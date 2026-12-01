@@ -258,29 +258,33 @@ void SetConnRoomLocked(const TcpConnectionPtr& conn, const std::string& roomId) 
     if (it != shard.map.end()) it->second.roomId = roomId;
 }
 
-// 客户端挂断状态：记录已处理过 bye 的连接，防止重复处理
-std::set<TcpConnectionPtr> g_bye_processed;
-std::mutex g_bye_mutex;
-
-// WebSocket 帧分片缓冲：连接 -> 已缓冲的消息片段
+// WebSocket 帧分片缓冲：单连接内累积跨帧分片
 struct WsFrameState {
     std::string buffer;       // 已累积的 payload 数据
     uint8_t opcode = 0;       // 首帧的 opcode（0x1=text, 0x2=binary）
     bool fragmenting = false; // 是否正在接收分片
 };
-std::unordered_map<TcpConnectionPtr, WsFrameState> g_frame_buffers;
-std::mutex g_frame_buffers_mutex;
 
-// TCP 层面的不完整帧缓冲区（解决跨TCP分片的WebSocket帧问题）
-std::unordered_map<TcpConnectionPtr, std::string> g_raw_buffer;
-std::mutex g_raw_buffer_mutex;
+// 连接级上下文：通过 muduo TcpConnection::setContext 挂到每条连接上。
+// 取代原 g_raw_buffer / g_frame_buffers / g_bye_processed / g_pong_pending
+// 四张全局表与四把全局互斥锁：
+//   - rawBuffer / frameState / byeProcessed 仅在所属 IO 线程访问，完全无锁；
+//   - pongPending / slowClosed 用 atomic 支持主循环定时器或对端线程并发访问；
+//   - 连接析构时随 TcpConnection 自动回收，杜绝断连漏清理。
+struct ConnContext {
+    std::string rawBuffer;
+    WsFrameState frameState;
+    bool byeProcessed = false;
+    std::atomic<bool> pongPending{false};
+    std::atomic<bool> slowClosed{false};
+};
 
-// 心跳存活：连接 -> 已发出 ping 但尚未收到 pong。
-// 条目存在 = 该连接欠我们一个 pong；连续两轮都没有就判定为半开连接并回收。
-// 没有这个机制时，客户端断网但 TCP 未正常关闭，连接会永远留在房间里，
-// 表现为"对方还能看到我在房间里，我重连却提示房间已满"。
-std::unordered_map<TcpConnectionPtr, bool> g_pong_pending;
-std::mutex g_heartbeat_mutex;
+std::shared_ptr<ConnContext> GetConnContext(const TcpConnectionPtr& conn) {
+    if (!conn) return nullptr;
+    const boost::any& ctx = conn->getContext();
+    if (ctx.empty()) return nullptr;
+    return boost::any_cast<std::shared_ptr<ConnContext>>(ctx);
+}
 
 // ICE 服务器配置（从 turn_config.json 加载）
 Json::Value g_turn_config;
@@ -936,35 +940,36 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame
     }
 
     if (frame.opcode == 0xA) {
-        // Pong — 心跳响应：销掉该连接欠下的 pong
-        {
-            std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-            g_pong_pending.erase(conn);
+        // Pong — 心跳响应：销掉该连接欠下的 pong（原子无锁）
+        if (auto ctx = GetConnContext(conn)) {
+            ctx->pongPending.store(false, std::memory_order_relaxed);
         }
         return "";
     }
 
-    // 数据帧处理（text=0x1, binary=0x2, continuation=0x0）
+    // 数据帧处理（text=0x1, binary=0x2, continuation=0x0），全部在连接所属 IO 线程无锁访问
+    auto ctx = GetConnContext(conn);
+    if (!ctx) return "";
+
     if (frame.opcode == 0x0) {
         // 延续帧
-        std::lock_guard<std::mutex> lock(g_frame_buffers_mutex);
-        auto it = g_frame_buffers.find(conn);
-        if (it == g_frame_buffers.end() || !it->second.fragmenting) {
+        WsFrameState& st = ctx->frameState;
+        if (!st.fragmenting) {
             LOG_WARN << "收到意外的延续帧，丢弃";
             return "";
         }
-        if (it->second.buffer.size() + frame.payload.size() > kMaxWsMessageBytes) {
+        if (st.buffer.size() + frame.payload.size() > kMaxWsMessageBytes) {
             LOG_WARN << "WebSocket 分片重组总长度超过上限 " << kMaxWsMessageBytes
                      << " 字节，断开连接: " << conn->peerAddress().toIpPort();
-            g_frame_buffers.erase(it);
+            st = WsFrameState();
             if (fatalError) *fatalError = true;
             return "";
         }
-        it->second.buffer += frame.payload;
+        st.buffer += frame.payload;
         if (frame.fin) {
             // 最后一个分片 — 重组完成
-            std::string complete = std::move(it->second.buffer);
-            g_frame_buffers.erase(it);
+            std::string complete = std::move(st.buffer);
+            st = WsFrameState();
             return complete;
         }
         return "";  // 还有更多分片
@@ -976,12 +981,9 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame
             return frame.payload;
         }
         // 分片消息的首帧 — 开始缓冲
-        std::lock_guard<std::mutex> lock(g_frame_buffers_mutex);
-        WsFrameState state;
-        state.opcode = frame.opcode;
-        state.buffer = frame.payload;
-        state.fragmenting = true;
-        g_frame_buffers[conn] = std::move(state);
+        ctx->frameState.opcode = frame.opcode;
+        ctx->frameState.buffer = frame.payload;
+        ctx->frameState.fragmenting = true;
         return "";  // 等待后续分片
     }
 
@@ -1049,6 +1051,22 @@ std::vector<TcpConnectionPtr> removeFromRoom(const TcpConnectionPtr& conn) {
     return rest;
 }
 
+// 背压断开慢客户端：必须用 forceClose() 而非 shutdown()。
+// muduo 的 shutdown() 会等 outputBuffer 发完才真正关闭写端，对端不读数据时永远关不掉；
+// forceClose() 立刻关 fd 并回收积压的发送缓冲。用 slowClosed 保证每条连接只记账一次。
+void DisconnectSlowClient(const TcpConnectionPtr& target, const char* scene) {
+    if (!target) return;
+    auto tctx = GetConnContext(target);
+    if (tctx && tctx->slowClosed.exchange(true, std::memory_order_relaxed)) {
+        return;
+    }
+    LOG_WARN << scene << "发现慢客户端（发送缓冲积压 "
+             << target->outputBuffer()->readableBytes() << " 字节，阈值 "
+             << kSlowClientBytes << "），强制断开：" << target->peerAddress().toIpPort();
+    g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
+    target->forceClose();
+}
+
 // 把一条消息发给一组连接（调用方保证已在锁外）。
 // 慢客户端直接断开：继续往里塞只会让服务端内存跟着涨。
 void BroadcastTo(const std::vector<TcpConnectionPtr>& targets,
@@ -1059,9 +1077,7 @@ void BroadcastTo(const std::vector<TcpConnectionPtr>& targets,
     for (const auto& t : targets) {
         if (!t || !t->connected()) continue;
         if (t->outputBuffer()->readableBytes() > kSlowClientBytes) {
-            LOG_WARN << "广播时发现慢客户端，断开：" << t->peerAddress().toIpPort();
-            g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
-            t->shutdown();
+            DisconnectSlowClient(t, "广播时");
             continue;
         }
         t->send(frame);
@@ -1088,22 +1104,13 @@ void onConnection(const TcpConnectionPtr& conn) {
         // 不关的话，服务端"刚写完上一条、紧接着写转发消息"会被 Nagle 压住，
         // 等对端延迟 ACK（典型 40ms），实测 offer 转发多出 43ms。
         conn->setTcpNoDelay(true);
+        conn->setContext(std::make_shared<ConnContext>());
         LOG_INFO << "新客户端连接：" << conn->peerAddress().toIpPort();
     } else {
         LOG_INFO << "客户端断开：" << conn->peerAddress().toIpPort();
         {
             std::lock_guard<std::mutex> lock(g_clients_mutex);
             g_ws_clients.erase(conn);
-        }
-        // 清理挂断状态记录
-        {
-            std::lock_guard<std::mutex> lock(g_bye_mutex);
-            g_bye_processed.erase(conn);
-        }
-        // 清理心跳状态
-        {
-            std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-            g_pong_pending.erase(conn);
         }
         // 先从房间移除，并通知房里剩下的人。
         // 必须放在清理身份表之前：房间索引（ConnAuth.roomId）就存在身份表里，
@@ -1116,16 +1123,8 @@ void onConnection(const TcpConnectionPtr& conn) {
             std::lock_guard<std::mutex> lock(shard.mutex);
             shard.map.erase(conn);
         }
-        // 清理帧分片缓冲
-        {
-            std::lock_guard<std::mutex> lock(g_frame_buffers_mutex);
-            g_frame_buffers.erase(conn);
-        }
-        // 清理TCP层面不完整帧缓冲
-        {
-            std::lock_guard<std::mutex> lock(g_raw_buffer_mutex);
-            g_raw_buffer.erase(conn);
-        }
+        // rawBuffer / frameState / byeProcessed / pongPending 挂在 ConnContext 上，
+        // 随 TcpConnection 析构自动释放，无需手工清理或加锁。
         // 断线不一定发过 bye，所以这里无条件通知（多人房间里是"通知所有人"）
         NotifyPeerLeft(rest, me, "disconnect");
     }
@@ -1339,15 +1338,13 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
         return;
     }
 
-    // 3. 处理 WebSocket 消息（使用支持分片重组的处理器）
+    // 3. 处理 WebSocket 消息（使用支持分片重组的处理器，完全在连接所属 IO 线程无锁运行）
+    auto ctx = GetConnContext(conn);
+    if (!ctx) return;
     // 先合并之前缓冲的不完整数据（TCP 分片场景）
-    {
-        std::lock_guard<std::mutex> lock(g_raw_buffer_mutex);
-        auto it = g_raw_buffer.find(conn);
-        if (it != g_raw_buffer.end()) {
-            msg = std::move(it->second) + msg;
-            g_raw_buffer.erase(it);
-        }
+    if (!ctx->rawBuffer.empty()) {
+        msg = std::move(ctx->rawBuffer) + msg;
+        ctx->rawBuffer.clear();
     }
 
     // 循环解析所有完整帧（处理 TCP 合并帧的场景）
@@ -1368,8 +1365,7 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                 return;
             }
             if (!msg.empty()) {
-                std::lock_guard<std::mutex> lock(g_raw_buffer_mutex);
-                g_raw_buffer[conn] = std::move(msg);
+                ctx->rawBuffer = std::move(msg);
             }
             return;
         }
@@ -1517,11 +1513,7 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
             // 1) 重新加入房间 = 新一次通话的开始，必须清除这条连接的历史挂断标记。
             // 否则连接复用（挂断后再次加入同一房间）时，第二次 bye 会被当成
             // "重复请求"丢弃，连接永久留在房间里，之后该房间一直报"房间已满"。
-            // 刻意放在取 g_rooms_mutex 之前，避免引入 g_rooms -> g_bye 的嵌套加锁。
-            {
-                std::lock_guard<std::mutex> lock(g_bye_mutex);
-                g_bye_processed.erase(conn);
-            }
+            ctx->byeProcessed = false;
 
             // 2) 一条连接只能属于一个房间：先从其它房间摘掉，并通知那边剩下的人
             const Json::Value meJson = PeerJson(conn);
@@ -1647,14 +1639,10 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                     continue;
                 }
                 // 背压：对端积压太多说明它读得太慢（或者连接已经半死不活）。
-                // 继续往里塞只会让服务端内存跟着涨，所以直接断开它。
+                // 继续往里塞只会让服务端内存跟着涨，所以直接强制断开它。
                 const size_t backlog = target->outputBuffer()->readableBytes();
                 if (backlog > kSlowClientBytes) {
-                    LOG_WARN << "对端发送缓冲积压 " << backlog << " 字节（阈值 "
-                             << kSlowClientBytes << "），判定为慢客户端并断开："
-                             << target->peerAddress().toIpPort();
-                    g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
-                    target->shutdown();
+                    DisconnectSlowClient(target, "定向转发时");
                     continue;
                 }
                 if (g_log_payload) {
@@ -1694,15 +1682,12 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
             // bye 保留为别名——老页面/老脚本还在发它。
             LOG_INFO << "客户端 " << conn->peerAddress().toIpPort() << " 请求离开房间（"
                      << type << "）";
-            {
-                std::lock_guard<std::mutex> lock(g_bye_mutex);
-                if (g_bye_processed.find(conn) != g_bye_processed.end()) {
-                    LOG_WARN << "连接 " << conn->peerAddress().toIpPort()
-                             << " 的 bye/leave_room 已处理过，忽略重复请求";
-                    continue;
-                }
-                g_bye_processed.insert(conn);
+            if (ctx->byeProcessed) {
+                LOG_WARN << "连接 " << conn->peerAddress().toIpPort()
+                         << " 的 bye/leave_room 已处理过，忽略重复请求";
+                continue;
             }
+            ctx->byeProcessed = true;
             const Json::Value meJson = PeerJson(conn);
             std::vector<TcpConnectionPtr> rest = removeFromRoom(conn);
             if (conn && conn->connected()) {
@@ -1833,8 +1818,33 @@ int main() {
         LOG_WARN << "鉴权已关闭（AUTH_REQUIRED=false），任何人可直接 join_room，仅用于调试";
     }
 
+    // 监听地址：支持 SIGNALING_LISTEN（格式 ip:port 或 :port，默认 0.0.0.0:8888）。
+    // 生产环境经 nginx 反代时推荐设为 127.0.0.1:8888 收口暴露面；跨机压测或局域网调试可用 0.0.0.0:8888。
+    std::string listenIp = "0.0.0.0";
+    uint16_t listenPort = static_cast<uint16_t>(PORT);
+    if (const char* listenEnv = ::getenv("SIGNALING_LISTEN")) {
+        const std::string spec(listenEnv);
+        if (!spec.empty()) {
+            const size_t colon = spec.rfind(':');
+            if (colon == std::string::npos || colon + 1 >= spec.size()) {
+                LOG_ERROR << "SIGNALING_LISTEN 格式非法（期望 ip:port，例如 127.0.0.1:8888）：" << spec;
+                return 1;
+            }
+            const std::string host = spec.substr(0, colon);
+            const int port = ::atoi(spec.substr(colon + 1).c_str());
+            if (port <= 0 || port > 65535) {
+                LOG_ERROR << "SIGNALING_LISTEN 端口非法：" << spec;
+                return 1;
+            }
+            listenIp = host.empty() ? "0.0.0.0" : host;
+            listenPort = static_cast<uint16_t>(port);
+        }
+    }
+
     EventLoop loop;
-    InetAddress addr(PORT);
+    InetAddress addr = (listenIp == "0.0.0.0")
+        ? InetAddress(listenPort)
+        : InetAddress(listenIp, listenPort);
     TcpServer server(&loop, addr, "VideoCallServer");
     server.setConnectionCallback(onConnection);
     server.setMessageCallback(onMessage);
@@ -1901,16 +1911,14 @@ int main() {
 
         std::vector<TcpConnectionPtr> alive;
         std::vector<TcpConnectionPtr> timeout;
-        {
-            std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
-            for (auto& conn : clients) {
-                if (!conn) continue;
-                if (g_pong_pending.count(conn) > 0) {
-                    timeout.push_back(conn);       // 上一轮的 ping 没等到 pong
-                } else {
-                    g_pong_pending[conn] = true;
-                    alive.push_back(conn);
-                }
+        for (auto& conn : clients) {
+            auto ctx = GetConnContext(conn);
+            if (!ctx) continue;
+            // exchange(true)：若原本已欠一个 pong，说明连续两轮无响应 → 回收半开连接
+            if (ctx->pongPending.exchange(true, std::memory_order_relaxed)) {
+                timeout.push_back(conn);
+            } else {
+                alive.push_back(conn);
             }
         }
 
@@ -1926,7 +1934,7 @@ int main() {
 
     LOG_INFO << "=====================================";
     LOG_INFO << "Muduo 视频通话服务器已启动！";
-    LOG_INFO << "监听端口：" << PORT;
+    LOG_INFO << "监听地址：" << listenIp << ":" << listenPort;
     LOG_INFO << "静态文件目录：./static/";
     if (!g_turn_config.isNull()) {
         LOG_INFO << "ICE 配置：从 turn_config.json 动态下发"
