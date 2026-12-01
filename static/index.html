@@ -1502,6 +1502,27 @@
     //
     // remoteAudioUnmuted：对端每次重新协商（开摄像头、静音切换）都会再触发 ontrack，
     // 如果每次都重新走静音兜底，用户刚点开的声音会被立刻静音回去。点过一次就一直算"要声音"。
+    // 偶发场景：远端流已在解码但 <video> 元素仍停在 videoWidth===0（首帧与 play() 竞争）。
+    // 600ms 后自检一次：若仍绑定同一条流、存在活跃视频轨且宽仍为 0（或暂停），补调一次 play()。
+    function scheduleVideoPlayRetry(videoEl, stream, onMutedFallback) {
+        if (!videoEl || !stream) return;
+        if (videoEl._playRetryTimer) clearTimeout(videoEl._playRetryTimer);
+        videoEl._playRetryTimer = setTimeout(() => {
+            videoEl._playRetryTimer = null;
+            if (videoEl.srcObject !== stream) return;
+            const hasLiveVideo = typeof stream.getVideoTracks === 'function' &&
+                stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
+            if (!hasLiveVideo) return;
+            if (videoEl.videoWidth > 0 && !videoEl.paused) return;
+            videoEl.play().catch(() => {
+                if (videoEl.srcObject !== stream) return;
+                videoEl.muted = true;
+                videoEl.play().catch(() => {});
+                if (typeof onMutedFallback === 'function') onMutedFallback();
+            });
+        }, 600);
+    }
+
     async function attachRemoteStream(stream) {
         const v = $('remoteVideo');
         v.srcObject = stream;
@@ -1509,6 +1530,7 @@
             v.muted = false;
             $('unmuteBtn').classList.remove('show');
             v.play().catch((e) => console.warn('远端恢复播放失败', e));
+            scheduleVideoPlayRetry(v, stream);
             return;
         }
         try {
@@ -1520,6 +1542,9 @@
             try { await v.play(); } catch (_) { /* 还是失败就先放着，用户点按钮会再试 */ }
             $('unmuteBtn').classList.add('show');
         }
+        scheduleVideoPlayRetry(v, stream, () => {
+            if (!remoteAudioUnmuted) $('unmuteBtn').classList.add('show');
+        });
     }
 
     // 用户点「点一下开启声音」：之后这条通话再也不做静音兜底
@@ -1794,6 +1819,7 @@
             v.muted = true;
             v.play().catch(() => {});
         }
+        scheduleVideoPlayRetry(v, entry.stream);
         if (entry.idleEl) entry.idleEl.classList.remove('active');
         card.classList.add('connected');
     }
