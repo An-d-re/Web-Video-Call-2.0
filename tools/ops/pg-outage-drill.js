@@ -141,19 +141,24 @@ function startDb() {
   const bob = new Client('bob');
   await alice.connect();
   alice.send({ type: 'auth', token: accessToken(301, 'alice') });
-  if (!(await alice.wait(isType('auth_ok')))) {
+  const aok = await alice.wait(isType('auth_ok'));
+  if (!aok) {
     console.log('  ！鉴权失败：确认 JWT_SECRET 与服务端一致');
     process.exit(2);
   }
   await bob.connect();
   bob.send({ type: 'auth', token: accessToken(302, 'bob') });
-  await bob.wait(isType('auth_ok'));
+  const bok = await bob.wait(isType('auth_ok'));
+  const alicePeerId = aok.peerId;
+  const bobPeerId = bok && bok.peerId;
   alice.send({ type: 'join_room', roomToken: roomToken(301, 'alice', room) });
   await alice.wait(isType('joined'));
   bob.send({ type: 'join_room', roomToken: roomToken(302, 'bob', room) });
-  await bob.wait(isType('joined'));
-  const started = await alice.wait(isType('start_call'), 6000);
-  ok('停机前双方已在通话中', !!started, started);
+  const bobJoined = await bob.wait(isType('joined'));
+  const pj = await alice.wait(isType('peer_joined'), 6000);
+  ok('停机前双方已在通话中',
+    !!pj && !!bobJoined && Array.isArray(bobJoined.peers) && bobJoined.peers.length === 1,
+    { pj, bobPeers: bobJoined && bobJoined.peers });
 
   const healthBefore = await request('GET', '/api/health');
   ok('停机前 /api/health 是正常的', healthBefore.status === 200 && /"db":"ok"/.test(healthBefore.body),
@@ -167,7 +172,7 @@ function startDb() {
   // 1. 通话应该完全不受影响：信令转发的消息照样通
   alice.msgs.length = 0;
   bob.msgs.length = 0;
-  alice.send({ type: 'ice', candidate: { probe: 1 } });
+  alice.send({ type: 'ice', from: alicePeerId, to: bobPeerId, candidate: { probe: 1 } });
   const iceThrough = await bob.wait((m) => m.type === 'ice' && m.candidate && m.candidate.probe === 1, 4000, true);
   ok('数据库停机时，信令仍然转发消息（通话不受影响）', !!iceThrough, iceThrough);
   ok('数据库停机时，两个连接都没被断开', alice.closed === false && bob.closed === false,
@@ -204,7 +209,7 @@ function startDb() {
   // 3. 原来那两条连接还活着 —— 这是整条演练的核心
   alice.msgs.length = 0;
   bob.msgs.length = 0;
-  alice.send({ type: 'ice', candidate: { probe: 2 } });
+  alice.send({ type: 'ice', from: alicePeerId, to: bobPeerId, candidate: { probe: 2 } });
   const iceAfter = await bob.wait((m) => m.type === 'ice' && m.candidate && m.candidate.probe === 2, 4000, true);
   ok('数据库恢复后，原来的通话连接仍然可用（全程没掉线）', !!iceAfter, iceAfter);
 

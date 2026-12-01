@@ -84,15 +84,36 @@ done
 
 echo
 echo "采样结束：$n 个样本 → $OUT"
-awk -F, 'NR==2 { first=$7; ffd=$8; fp95=$9; fel=$11 }
-         NR>2  { last=$7; lfd=$8; lp95=$9; lel=$11 }
-         END {
-             if (NR < 3) { print "样本太少，至少需要 2 个点"; exit }
-             printf "内存：%.1f MB → %.1f MB（增长 %.2f MB）\n", first/1048576, last/1048576, (last-first)/1048576
-             printf "fd  ：%d → %d（增长 %d）\n", ffd, lfd, lfd-ffd
-             printf "转发 P95：%.3f ms → %.3f ms\n", fp95*1000, lp95*1000
-             printf "错误总数：%d → %d\n", fel, lel
-             printf "判据：内存增长 < 2 MB、fd 不增长、P95 漂移 < 20%%、错误为 0 → "
-             if ((last-first) < 2*1048576 && (lfd-ffd) <= 0 && fel == lel) print "通过（P95 漂移请对照上面的 CSV 自行确认）"
-             else print "未通过，看上面的数字"
-         }' "$OUT"
+# 判据只在"稳态窗口"里算：连接数达到峰值的那些样本。
+# 拿第一个样本和最后一个样本比是错的——爬坡期建连会一次性把 RSS 抬高几 MB，
+# 那是分配而不是泄漏，混进来就会把正常的长稳判成未通过。
+awk -F, '
+    NR > 1 {
+        n++; ws[n] = $3 + 0; rss[n] = $7 + 0; fds[n] = $8 + 0; p95[n] = $9 + 0; err[n] = $11 + 0
+        if ($3 + 0 > peak) peak = $3 + 0
+    }
+    END {
+        if (n < 4) { print "样本太少，至少需要 4 个点"; exit }
+
+        printf "全程：内存 %.1f → %.1f MB（+%.2f MB）、fd %d → %d、转发 P95 %.3f → %.3f ms、错误 %d → %d\n", \
+            rss[1] / 1048576, rss[n] / 1048576, (rss[n] - rss[1]) / 1048576, \
+            fds[1], fds[n], p95[1] * 1000, p95[n] * 1000, err[1], err[n]
+        printf "      （全程数字含爬坡期的建连分配，仅供对照，不作为判据）\n"
+
+        m = 0
+        for (i = 1; i <= n; i++) if (ws[i] == peak) { m++; idx[m] = i }
+        if (m < 4) { print "稳态样本不足 4 个（峰值连接 " peak "），无法判稳态"; exit }
+
+        for (i = 1; i <= 4; i++) { hsum += rss[idx[i]]; tsum += rss[idx[m - 4 + i]] }
+        hs = hsum / 4; ts = tsum / 4
+
+        printf "稳态：连接 %d、样本 %d 个、内存 %.2f → %.2f MB（+%.2f MB）、fd %d → %d、转发 P95 %.3f → %.3f ms\n", \
+            peak, m, hs / 1048576, ts / 1048576, (ts - hs) / 1048576, \
+            fds[idx[1]], fds[idx[m]], p95[idx[1]] * 1000, p95[idx[m]] * 1000
+
+        printf "判据（只看稳态窗口）：内存增长 < 2 MB、fd 不增长、错误为 0 → "
+        if ((ts - hs) < 2 * 1048576 && (fds[idx[m]] - fds[idx[1]]) <= 0 && err[n] == 0)
+            print "通过"
+        else
+            print "未通过，看上面的数字"
+    }' "$OUT"

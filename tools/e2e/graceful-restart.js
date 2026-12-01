@@ -4,7 +4,7 @@
 // 杀掉正在跑的服务，不能塞进 ws-smoke.js（那套用例是只读的、可以随时跑）。
 //
 // 用例：
-//   1. A/B 两个连接入同一房间，拿到 start_call（确保真的在通话状态）
+//   1. A/B 两个连接入同一房间，确认已互相发现（peer_joined / joined.peers）
 //   2. 重启服务端 -> 双方都应收到 {type:"server_shutdown", retryAfterMs:3000}
 //   3. 连接随后被关闭（而不是一直挂着）
 //   4. 按服务端给的建议延迟重连，能正常鉴权（说明它确实回来了）
@@ -167,9 +167,11 @@ function restartServer() {
   alice.send({ type: 'join_room', roomToken: roomToken(201, 'alice', room) });
   await alice.wait(isType('joined'));
   bob.send({ type: 'join_room', roomToken: roomToken(202, 'bob', room) });
-  await bob.wait(isType('joined'));
-  const s1 = await alice.wait(isType('start_call'), 6000);
-  ok('重启前双方已在通话中（收到 start_call）', !!s1, s1);
+  const bobJoined = await bob.wait(isType('joined'));
+  const pj = await alice.wait(isType('peer_joined'), 6000);
+  ok('重启前双方已在通话中（收到 peer_joined 且名单含对端）',
+    !!pj && !!bobJoined && Array.isArray(bobJoined.peers) && bobJoined.peers.length === 1,
+    { pj, bobPeers: bobJoined && bobJoined.peers });
 
   // 2. 重启服务端，等 server_shutdown
   console.log(HARD

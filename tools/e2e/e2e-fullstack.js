@@ -1,4 +1,4 @@
-// 真全栈 e2e：浏览器之外最接近真实链路的一层。
+﻿// 真全栈 e2e：浏览器之外最接近真实链路的一层。
 //   https://<host>/            → nginx → /opt/webrtc/static
 //   https://<host>/api/...     → nginx → Go auth (127.0.0.1:8080) → PostgreSQL
 //   wss://<host>/ws            → nginx upgrade → C++ muduo (127.0.0.1:8888)
@@ -218,37 +218,48 @@ const suffix = Date.now().toString(36).slice(-5);
 
   wsA.send({ type: 'join_room', roomToken: roomTokenA });
   const jA = await wsA.wait(T('joined'));
-  ok('A 入房 peers=1 inCall=false', !!jA && jA.peers === 1 && jA.inCall === false, jA);
+  ok('A 入房：空名单、人数 1、上限 4、有 self.peerId',
+    !!jA && Array.isArray(jA.peers) && jA.peers.length === 0 && jA.peerCount === 1 &&
+    jA.maxPeers >= 2 && jA.self && !!jA.self.peerId, jA);
 
   const wsB = new WS(); await wsB.connect();
   wsB.send({ type: 'auth', token: tokenB });
   await wsB.wait(T('auth_ok'));
   wsB.send({ type: 'join_room', roomToken: roomTokenB });
   const jB = await wsB.wait(T('joined'));
-  ok('B 入房 peers=2 inCall=true', !!jB && jB.peers === 2 && jB.inCall === true, jB);
+  ok('B 入房：看到 A 的名片、inCall=true、人数 2',
+    !!jB && Array.isArray(jB.peers) && jB.peers.length === 1 && jB.inCall === true &&
+    jB.peerCount === 2 && jB.peers[0].displayName === '爱丽丝', jB);
 
-  const sA = await wsA.wait(T('start_call'));
-  const sB = await wsB.wait(T('start_call'));
-  ok('A 收到 start_call（initiator=true, peer=鲍勃）',
-    !!sA && sA.initiator === true && sA.peer && sA.peer.displayName === '鲍勃', sA);
-  ok('B 收到 start_call（initiator=false, peer=爱丽丝）',
-    !!sB && sB.initiator === false && sB.peer && sB.peer.displayName === '爱丽丝', sB);
+  // 新协议没有 start_call：进房消息里就带着在场名单和 ICE 配置，
+  // 由后进者按名单逐个定向发起 offer
+  ok('A 收到 peer_joined 广播', (await wsA.wait(T('peer_joined'))).peer.displayName === '鲍勃');
+  ok('进房就下发了 TURN 临时凭据（joined.iceServers）',
+    Array.isArray(jB.iceServers) && jB.iceServers.some((s) => String(s.urls).includes('turn:') && s.username && s.credential));
 
-  wsA.send({ type: 'offer', sdp: { type: 'offer', sdp: 'v=0\r\nfake' } });
-  const fwd = await wsB.wait(T('offer'));
-  ok('offer 经 nginx 转发给对端', !!fwd && fwd.sdp && fwd.sdp.sdp.includes('v=0'), fwd);
+  const aPeer = jA.self.peerId;
+  const bPeer = jB.self.peerId;
 
-  wsB.send({ type: 'answer', sdp: { type: 'answer', sdp: 'v=0\r\nanswer' } });
-  const ans = await wsA.wait(T('answer'));
-  ok('answer 转发给对方', !!ans, ans);
+  wsB.send({ type: 'offer', to: aPeer, from: bPeer, sdp: { type: 'offer', sdp: 'v=0\r\nfake' } });
+  const fwd = await wsA.wait(T('offer'));
+  ok('定向 offer 经 nginx 转发给对端（带 to/from）',
+    !!fwd && fwd.sdp && fwd.sdp.sdp.includes('v=0') && fwd.from === bPeer, fwd);
 
-  wsA.send({ type: 'ice', candidate: { candidate: 'candidate:1 1 udp 1 192.168.220.1 5000 typ host' } });
-  const ice = await wsB.wait(T('ice'));
-  ok('ICE candidate 转发', !!ice, ice);
+  wsA.send({ type: 'answer', to: bPeer, from: aPeer, sdp: { type: 'answer', sdp: 'v=0\r\nanswer' } });
+  const ans = await wsB.wait(T('answer'));
+  ok('answer 转发给对方', !!ans && ans.from === aPeer, ans);
+
+  wsB.send({ type: 'ice', to: aPeer, from: bPeer, candidate: { candidate: 'candidate:1 1 udp 1 192.168.220.1 5000 typ host' } });
+  const ice = await wsA.wait(T('ice'));
+  ok('ICE candidate 转发', !!ice && ice.from === bPeer, ice);
+
+  wsB.send({ type: 'chat', text: '通过 nginx 发的消息' });
+  const chat = await wsA.wait(T('chat'));
+  ok('chat 扇出给对端（带 from）', !!chat && chat.text === '通过 nginx 发的消息' && chat.from === bPeer, chat);
 
   wsB.send({ type: 'bye' });
-  const bye = await wsA.wait(T('bye'));
-  ok('bye 转发', !!bye, bye);
+  const bye = await wsA.wait(T('peer_left'));
+  ok('bye 让对端收到 peer_left（reason=bye）', !!bye && bye.reason === 'bye', bye);
 
   console.log('\n-- 解散房间 --');
   const delBad = await req('DELETE', `/api/rooms/${roomId}`, undefined, tokenB);

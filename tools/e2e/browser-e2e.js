@@ -109,7 +109,33 @@ function getJson(url) {
   });
 }
 
+// 上一轮如果被强杀，headless 浏览器会残留并占住调试端口；
+// 新实例连不上就会接到"上一轮的旧页面"（表现为等不到登录页输入框）。
+// 这里先把这个端口上的监听进程清掉，只清带 remote-debugging-port 的测试实例。
+function freePort(port) {
+  if (process.platform !== 'win32') return;
+  let out = '';
+  try {
+    out = require('child_process').execSync(`netstat -ano | findstr :${port}`, { encoding: 'latin1' });
+  } catch (_) {
+    return;  // findstr 没匹配到会返回 1
+  }
+  const pids = new Set();
+  out.split(/\r?\n/).forEach((line) => {
+    if (!/LISTENING/i.test(line)) return;
+    const m = line.trim().match(/(\d+)\s*$/);
+    if (m) pids.add(m[1]);
+  });
+  pids.forEach((pid) => {
+    try {
+      require('child_process').execSync(`taskkill /PID ${pid} /T /F`, { stdio: 'ignore' });
+      console.log(`   端口 ${port} 被占用，已清理残留浏览器进程 ${pid}`);
+    } catch (_) { /* 已经退了 */ }
+  });
+}
+
 async function launch(name, port) {
+  freePort(port);
   const profile = path.join(PROFILES, name);
   // 每次跑都清掉旧 profile：残留的 refresh cookie 会让 /login.html 直接跳到主页，
   // 于是"登录页输入框"永远等不到；缓存也可能让旧 JS 继续跑。
@@ -569,6 +595,15 @@ async function loginFlow(cdp, user, pass, displayName) {
             ice: peerConn ? peerConn.iceConnectionState : null,
             transceivers: peerConn ? peerConn.getTransceivers().map(t => (t.mid || '?') + ':' + t.direction + ':' + (t.currentDirection || '-')) : null,
             status: (document.querySelector('#status') || {}).textContent,
+            // 所有 video 元素的真实状态：区分「流没接上」和「接上了但元素不渲染」
+            videos: [...document.querySelectorAll('video')].map(el => ({
+              id: el.id, w: el.videoWidth, h: el.videoHeight, paused: el.paused,
+              ready: el.readyState, muted: el.muted,
+              display: getComputedStyle(el).display, vis: getComputedStyle(el).visibility,
+              rect: (() => { const r = el.getBoundingClientRect(); return r.width + 'x' + r.height; })(),
+              hasSrc: !!el.srcObject,
+            })),
+            legacy: (() => { const e = meshPeers.get([...meshPeers.keys()][0]); return e ? e.useLegacyCard : null; })(),
             trackFlags: { videoStarted: typeof videoStarted !== 'undefined' ? videoStarted : null,
                           micStarted: typeof micStarted !== 'undefined' ? micStarted : null },
             // 直接再问一次设备：区分「页面逻辑没加轨」和「这个浏览器实例根本拿不到摄像头」

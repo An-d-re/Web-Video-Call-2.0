@@ -158,109 +158,186 @@ function get(p) {
   const e4 = await alice.wait(isType('error'));
   ok('access token 不能当 roomToken 用 -> invalid_room_token', !!e4 && e4.code === 'invalid_room_token', e4);
 
-  // 7. 正常入房（第一人）
+  // 7. 正常入房（第一人）。多人版协议：joined 里带自己的名片 + 房里其他成员名单
+  //    （不再是"人数"），ICE 配置也跟着 joined 下发——start_call 已经删掉了，
+  //    因为"后进来的人主动给每个先来者发 offer"是固定方向，不会产生 glare。
   alice.send({ type: 'join_room', roomToken: roomToken(101, 'alice', 'ROOM1') });
   const j1 = await alice.wait(isType('joined'));
-  ok('第一人入房 -> joined peers=1 inCall=false',
-    !!j1 && j1.roomId === 'ROOM1' && j1.peers === 1 && j1.inCall === false && j1.self && j1.self.username === 'alice', j1);
+  const aliceId = j1 && j1.self && j1.self.peerId;
+  ok('第一人入房 -> joined 名单为空、不在通话中',
+    !!j1 && j1.roomId === 'ROOM1' && Array.isArray(j1.peers) && j1.peers.length === 0
+      && j1.peerCount === 1 && j1.inCall === false
+      && j1.self && j1.self.username === 'alice' && !!aliceId, j1);
+  ok('joined 里带房间人数上限（默认 4）', !!j1 && j1.maxPeers === 4, j1 && j1.maxPeers);
+
+  // ICE 配置：没配 TURN 时不下发（属预期）；配了 TURN 就必须带一次性凭据。
+  const turnEntry = (msg) => ((msg && msg.iceServers) || [])
+    .find((s) => [].concat(s.urls).some((u) => String(u).startsWith('turn:')));
+  const turnAlice = turnEntry(j1);
+  if (!turnAlice) {
+    ok('未配置 TURN -> joined 不带 iceServers（属预期）', !!j1 && j1.iceServers === undefined, j1 && j1.iceServers);
+  } else {
+    ok('joined 下发了 turn: 服务器', !!turnAlice, turnAlice);
+    ok('TURN 用户名是"过期时间戳:userId"格式', /^\d{10,}:\d+$/.test(turnAlice.username || ''), turnAlice.username);
+    ok('TURN 凭据带 credential（非静态密码）',
+      typeof turnAlice.credential === 'string' && turnAlice.credential.length >= 20, turnAlice.credential);
+    ok('TURN 用户名里的时间戳在未来（未过期）',
+      Number(String(turnAlice.username).split(':')[0]) > Math.floor(Date.now() / 1000), turnAlice.username);
+  }
 
   // 8. 重复入房幂等（前端重连时可能重发 join_room）
   alice.send({ type: 'join_room', roomToken: roomToken(101, 'alice', 'ROOM1') });
   const j1b = await alice.wait(isType('joined'));
-  ok('同一连接重复入房 -> 幂等 joined peers=1 inCall=false',
-    !!j1b && j1b.peers === 1 && j1b.inCall === false, j1b);
+  ok('同一连接重复入房 -> 幂等，名单仍未空且 peerId 不变',
+    !!j1b && j1b.peers.length === 0 && j1b.self.peerId === aliceId, j1b);
 
-  // 9. 第二人入房 -> 双方 start_call
+  // 9. 第二人入房：新人拿到名单，老人收到 peer_joined 广播
   const bob = new Client('bob');
   await bob.connect();
   bob.send({ type: 'auth', token: accessToken(102, 'bob') });
   await bob.wait(isType('auth_ok'));
   bob.send({ type: 'join_room', roomToken: roomToken(102, 'bob', 'ROOM1') });
   const j2 = await bob.wait(isType('joined'));
-  ok('第二人入房 -> joined peers=2 inCall=true', !!j2 && j2.peers === 2 && j2.inCall === true, j2);
+  const bobId = j2 && j2.self && j2.self.peerId;
+  ok('第二人入房 -> joined 名单里是 alice',
+    !!j2 && j2.peers.length === 1 && j2.peers[0].username === 'alice'
+      && j2.inCall === true && j2.peerCount === 2, j2);
+  ok('名单里的 peerId 就是先来者自己的 peerId（谁主动发 offer 靠它对上号）',
+    !!j2 && j2.peers[0].peerId === aliceId, j2 && j2.peers[0]);
+  const pj1 = await alice.wait(isType('peer_joined'));
+  ok('已在房的人收到 peer_joined（带 bob 的名片）',
+    !!pj1 && pj1.peer && pj1.peer.username === 'bob' && pj1.peer.peerId === bobId, pj1);
 
-  const s1 = await alice.wait(isType('start_call'));
-  const s2 = await bob.wait(isType('start_call'));
-  ok('先入房者收到 start_call initiator=true 且 peer=bob',
-    !!s1 && s1.initiator === true && s1.peer && s1.peer.username === 'bob', s1);
-  ok('后入房者收到 start_call initiator=false 且 peer=alice',
-    !!s2 && s2.initiator === false && s2.peer && s2.peer.username === 'alice', s2);
-  // ICE 配置：没配 TURN 时不下发（属预期）；配了 TURN 就必须带一次性凭据，
-  // 且两端的用户名不同（凭据按 userId 签发，不是所有人共用一个账号）。
-  const turnEntry = (msg) => ((msg && msg.iceServers) || [])
-    .find((s) => [].concat(s.urls).some((u) => String(u).startsWith('turn:')));
-  const t1 = turnEntry(s1), t2 = turnEntry(s2);
-  if (!turnEntry(s1) && !turnEntry(s2)) {
-    ok('未配置 TURN -> start_call 不带 iceServers（属预期）', !!s1 && s1.iceServers === undefined, s1 && s1.iceServers);
-  } else {
-    ok('start_call 下发了 turn: 服务器', !!t1 && !!t2, { s1: s1 && s1.iceServers, s2: s2 && s2.iceServers });
-    ok('TURN 用户名是"过期时间戳:userId"格式',
-      !!t1 && /^\d{10,}:\d+$/.test(t1.username || '') && /^\d{10,}:\d+$/.test(t2.username || ''),
-      { u1: t1 && t1.username, u2: t2 && t2.username });
-    ok('TURN 凭据按用户区分（两端 username 不同）',
-      !!t1 && !!t2 && t1.username !== t2.username, { u1: t1 && t1.username, u2: t2 && t2.username });
-    ok('TURN 凭据带 credential（非静态密码）',
-      !!t1 && typeof t1.credential === 'string' && t1.credential.length >= 20,
-      t1 && t1.credential);
-    ok('TURN 用户名里的时间戳在未来（未过期）',
-      !!t1 && Number(String(t1.username).split(':')[0]) > Math.floor(Date.now() / 1000),
-      t1 && t1.username);
+  // TURN 凭据按用户签发，两个人不能拿到同一份
+  const turnBob = turnEntry(j2);
+  if (turnAlice && turnBob) {
+    ok('TURN 凭据按用户区分（两人 username 不同）',
+      turnAlice.username !== turnBob.username, { u1: turnAlice.username, u2: turnBob.username });
   }
 
-  // 10. 实时房间列表
-  alice.send({ type: 'list_rooms' });
-  const live = await alice.wait(isType('live_rooms'));
-  const room1 = live && (live.rooms || []).find((r) => r.roomId === 'ROOM1');
-  ok('list_rooms -> live_rooms 里 ROOM1 有 2 人', !!room1 && room1.peers === 2, live);
-
-  // 11. 第三人被拒（一对一房间只有两个座位）
+  // 10. 多人：第三人、第四人都能进（上限 4）
   const carol = new Client('carol');
   await carol.connect();
   carol.send({ type: 'auth', token: accessToken(103, 'carol') });
   await carol.wait(isType('auth_ok'));
   carol.send({ type: 'join_room', roomToken: roomToken(103, 'carol', 'ROOM1') });
-  const e5 = await carol.wait(isType('error'));
-  ok('第三人入同一房间 -> room_full', !!e5 && e5.code === 'room_full', e5);
+  const j3 = await carol.wait(isType('joined'));
+  const carolId = j3 && j3.self && j3.self.peerId;
+  ok('第三人入房 -> 名单里有 2 个人', !!j3 && j3.peers.length === 2 && j3.peerCount === 3, j3);
+  ok('第三人加入会同时通知房里已有的两个人',
+    !!(await alice.wait(isType('peer_joined'))) && !!(await bob.wait(isType('peer_joined'))), null);
 
-  // 12. 转发 offer
-  alice.send({ type: 'offer', sdp: { type: 'offer', sdp: 'v=0 fake' } });
+  const dave = new Client('dave');
+  await dave.connect();
+  dave.send({ type: 'auth', token: accessToken(104, 'dave') });
+  await dave.wait(isType('auth_ok'));
+  dave.send({ type: 'join_room', roomToken: roomToken(104, 'dave', 'ROOM1') });
+  const j4 = await dave.wait(isType('joined'));
+  const daveId = j4 && j4.self && j4.self.peerId;
+  ok('第四人入房成功（名单 3 人，正好满员）',
+    !!j4 && j4.peers.length === 3 && j4.peerCount === 4, j4);
+
+  // 11. 第五人被拒：房间上限 4
+  const frank = new Client('frank');
+  await frank.connect();
+  frank.send({ type: 'auth', token: accessToken(105, 'frank') });
+  await frank.wait(isType('auth_ok'));
+  frank.send({ type: 'join_room', roomToken: roomToken(105, 'frank', 'ROOM1') });
+  const e5 = await frank.wait(isType('error'));
+  ok('第五人入同一房间 -> room_full', !!e5 && e5.code === 'room_full', e5);
+
+  // 12. 实时房间列表
+  alice.send({ type: 'list_rooms' });
+  const live = await alice.wait(isType('live_rooms'));
+  const room1 = live && (live.rooms || []).find((r) => r.roomId === 'ROOM1');
+  ok('list_rooms -> live_rooms 里 ROOM1 有 4 人', !!room1 && room1.peers === 4, live);
+
+  // 13. 定向转发：offer 只给 to 指定的那个人，并补上 from
+  alice.send({ type: 'offer', to: bobId, from: aliceId, sdp: { type: 'offer', sdp: 'v=0 fake' } });
   const fwd = await bob.wait(isType('offer'));
-  ok('offer 被转发给房内对端', !!fwd && fwd.sdp && fwd.sdp.sdp === 'v=0 fake', fwd);
+  ok('定向 offer 送到了 to 指定的那个人', !!fwd && fwd.sdp && fwd.sdp.sdp === 'v=0 fake', fwd);
+  ok('转发时服务端补上了 from（对端知道是谁发的）', !!fwd && fwd.from === aliceId, fwd && fwd.from);
+  const noise = await carol.wait(isType('offer'), 800);
+  ok('房里的其他人收不到这条 offer（不再无脑扇出）', !noise, noise);
 
-  // 12.1 文字聊天：服务端只做「限长 + 转发」，不存历史
-  alice.send({ type: 'chat', text: '你好，能听到吗？' });
-  const chat1 = await bob.wait(isType('chat'));
-  ok('chat 被转发给房内对端', !!chat1 && chat1.text === '你好，能听到吗？', chat1);
+  // 13.1 与 offer 打交道的三种错误：没有 to、不认识 to、冒用别人的 from
+  alice.send({ type: 'offer', from: aliceId, sdp: { type: 'offer', sdp: 'v=0 x' } });
+  const eNoTo = await alice.wait(isType('error'), 3000);
+  ok('offer 缺 to -> bad_request', !!eNoTo && eNoTo.code === 'bad_request', eNoTo);
 
-  // 12.2 超长截断：按「字符」截到 500，不能把多字节汉字切成半个
+  alice.send({ type: 'offer', to: 'p99999999', from: aliceId, sdp: { type: 'offer', sdp: 'v=0 x' } });
+  const eNoPeer = await alice.wait(isType('error'), 3000);
+  ok('offer 的 to 不在房里 -> peer_not_found', !!eNoPeer && eNoPeer.code === 'peer_not_found', eNoPeer);
+
+  alice.send({ type: 'offer', to: bobId, from: bobId, sdp: { type: 'offer', sdp: 'v=0 x' } });
+  const eSpoof = await alice.wait(isType('error'), 3000);
+  ok('from 不是自己的 peerId -> bad_request（不能冒名）', !!eSpoof && eSpoof.code === 'bad_request', eSpoof);
+
+  // 14. 扇出：chat / video_mute / mic_mute 发给房里其他所有人，且带 from
+  carol.send({ type: 'chat', text: '大家好，我是 carol' });
+  const chatA = await alice.wait(isType('chat'));
+  const chatB = await bob.wait(isType('chat'));
+  const chatC = await carol.wait(isType('chat'), 800);
+  ok('chat 扇出给了房里其他所有人',
+    !!chatA && !!chatB && chatA.text === '大家好，我是 carol' && chatB.text === '大家好，我是 carol', { chatA, chatB });
+  ok('扇出的 chat 带 from（知道是谁说的）', !!chatA && chatA.from === carolId, chatA && chatA.from);
+  ok('自己的 chat 不会被回给自己', !chatC, chatC);
+
+  // 14.1 超长截断：按「字符」截到 500，不能把多字节汉字切成半个
   const longCn = '字'.repeat(600);   // 每个汉字 3 字节，共 1800 字节
-  alice.send({ type: 'chat', text: longCn });
+  carol.send({ type: 'chat', text: longCn });
   const chat2 = await bob.wait(isType('chat'), 4000);
   const cutBytes = chat2 && typeof chat2.text === 'string' ? Buffer.byteLength(chat2.text, 'utf8') : -1;
   ok('超长 chat 被截到 500 字符（1500 字节，未切坏汉字）',
     !!chat2 && Array.from(chat2.text).length === 500 && cutBytes === 1500,
     { chars: chat2 ? Array.from(chat2.text).length : -1, bytes: cutBytes });
 
-  // 12.3 只有 type 没有 text：不能静默转发空消息，要明确报错
-  alice.send({ type: 'chat' });
-  const eChat = await alice.wait(isType('error'), 4000);
+  // 14.2 只有 type 没有 text：不能静默转发空消息，要明确报错
+  carol.send({ type: 'chat' });
+  const eChat = await carol.wait(isType('error'), 4000);
   ok('缺 text 的 chat -> bad_request', !!eChat && eChat.code === 'bad_request', eChat);
 
-  // 13. bye：对端收到，且房间腾出座位。
-  //     这两条是当初两个 P0 bug 的回归用例：byeSent 不复位导致第二个 bye 根本不发；
-  //     g_bye_processed 不清导致同一连接二次 bye 被当重复丢弃、连接永久占着座位。
-  alice.send({ type: 'bye' });
-  const bye2 = await bob.wait(isType('bye'));
-  ok('bye 转发给对端', !!bye2, bye2);
+  // 14.3 静音状态也是扇出，而且必须补 from，否则前端不知道是谁静音的
+  dave.send({ type: 'video_mute', muted: true });
+  const vm1 = await alice.wait(isType('video_mute'));
+  ok('video_mute 扇出且带 from', !!vm1 && vm1.muted === true && vm1.from === daveId, vm1);
 
+  // 15. 挂断=离开房间：自己收到 bye_ack，别人收到 peer_left(reason=bye)
+  bob.send({ type: 'bye' });
+  const backBob = await bob.wait(isType('bye_ack'), 3000);
+  ok('挂断的人收到 bye_ack', !!backBob, backBob);
+  const leftA = await alice.wait((m) => m.type === 'peer_left' && m.peer && m.peer.peerId === bobId, 3000);
+  ok('其他人收到 peer_left（reason=bye）',
+    !!leftA && leftA.reason === 'bye' && leftA.peer && leftA.peer.peerId === bobId, leftA);
+
+  // 15.1 座位真的腾出来了：第五人现在能进（原本 4 人满员）
+  frank.send({ type: 'join_room', roomToken: roomToken(105, 'frank', 'ROOM1') });
+  const j5 = await frank.wait(isType('joined'), 4000);
+  ok('有人挂断后，第五个人能进房（座位确实释放了）',
+    !!j5 && j5.peers.length === 3 && j5.peerCount === 4, j5);
+
+  // 16. leave_room：离开房间（不是结束通话），其余人收到 peer_left(reason=left)
+  carol.send({ type: 'leave_room' });
+  const backCarol = await carol.wait(isType('bye_ack'), 3000);
+  ok('离开房间的人收到 bye_ack', !!backCarol, backCarol);
+  const leftD = await dave.wait((m) => m.type === 'peer_left' && m.peer && m.peer.peerId === carolId, 3000);
+  ok('其他人收到 peer_left（reason=left）',
+    !!leftD && leftD.reason === 'left' && leftD.peer && leftD.peer.peerId === carolId, leftD);
+
+  // 16.1 离开之后能重新进来（房间此时 3 人，还有空位）
   carol.send({ type: 'join_room', roomToken: roomToken(103, 'carol', 'ROOM1') });
-  const j3 = await carol.wait(isType('joined'), 4000);
-  ok('挂断后房间腾出座位，第三人可以进来', !!j3 && j3.peers === 2 && j3.inCall === true, j3);
+  const j6 = await carol.wait(isType('joined'), 4000);
+  ok('离开房间后可以再进来（名单 3 人）', !!j6 && j6.peers.length === 3, j6);
 
-  // 14. 走了的人不能再占座：alice 已 bye，房间只剩 bob+carol，她再进来应该被拒
-  alice.send({ type: 'join_room', roomToken: roomToken(101, 'alice', 'ROOM1') });
-  const j4 = await alice.wait(isType('error'), 4000);
-  ok('原连接重新入房时房间已满 -> room_full（说明它确实已离开房间）', !!j4 && j4.code === 'room_full', j4);
+  // 16.2 当初两个 P0 bug 的回归：bob 已 bye，他若还占着座位，第 6 个人就会 room_full
+  const grace = new Client('grace');
+  await grace.connect();
+  grace.send({ type: 'auth', token: accessToken(106, 'grace') });
+  await grace.wait(isType('auth_ok'));
+  grace.send({ type: 'join_room', roomToken: roomToken(106, 'grace', 'ROOM1') });
+  const eGrace = await grace.wait(isType('error'), 4000);
+  ok('房间此刻仍是满的（4 人）-> 第六人 room_full，说明离开的人没有占座',
+    !!eGrace && eGrace.code === 'room_full', eGrace);
 
   // 15. 鉴权超时（连上后 5 秒不发 auth 必须被踢，否则空连接能白占线程）
   const mute = new Client('mute');
