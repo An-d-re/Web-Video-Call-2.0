@@ -172,11 +172,11 @@ node tools/e2e/browser-e2e.js 192.168.220.128 --relay
 
 | 层 | 命令 | 结果 |
 |---|---|---|
-| 协议层（WebSocket 协议 + 4 人容量 + 定向/扇出 + 限流） | `JWT_SECRET=<虚机密钥> node tools/e2e/ws-smoke.js 192.168.220.128 8888` | **52/52** |
+| 协议层（WebSocket 协议 + 4 人容量 + 定向/扇出 + 1 MiB 防 DoS + 限流） | `JWT_SECRET=<虚机密钥> node tools/e2e/ws-smoke.js 192.168.220.128 8888` | **54/54** |
 | 全栈层（nginx + Go + PG + WSS + 新协议入房/转发） | `node tools/e2e/e2e-fullstack.js 192.168.220.128` | **35/35** |
 | 1:1 浏览器层（真 Edge + 假摄像头，含屏幕共享/质量/聊天/切设备/手机布局） | `node tools/e2e/browser-e2e.js 192.168.220.128` | **57/57**（强制 TURN 中继 **62/62**） |
-| 3 人 Mesh 浏览器层（3 个真 Edge 互见两路画面 + 聊天 + 退房收格） | `node tools/e2e/mesh-e2e.js 192.168.220.128` | **24/24** |
-| 故障演练（优雅下线 / SIGKILL / 数据库停机 / 备份恢复） | `graceful-restart.js`、`pg-outage-drill.js`、`restore-drill.sh` | **6/6 · 5/5 · 9/9 · 4 表一致** |
+| 3 人 Mesh 浏览器层（3 个真 Edge 互见 + 聊天 + 主对端离场接管无冻帧） | `node tools/e2e/mesh-e2e.js 192.168.220.128` | **26/26** |
+| 故障与背压演练（优雅下线 / SIGKILL / 数据库停机 / 慢客户端背压 / 备份恢复） | `graceful-restart.js`、`pg-outage-drill.js`、`slow-client-drill.js`、`restore-drill.sh` | **6/6 · 5/5 · 9/9 · 8/8 · 4 表一致** |
 | 性能与长稳（2000 连接压测 + 1 小时 50×4 人 Mesh 长稳） | `tools/load/loadtest.js`、`tools/ops/soak-sample.sh` | 转发 P95 **0.1 ms** / P99 **0.25 ms**；1 小时 585 万转发稳态 RSS **+0.13 MB**、fd 零增长、0 错误 |
 
 **3. 一句话架构**
@@ -188,6 +188,5 @@ node tools/e2e/browser-e2e.js 192.168.220.128 --relay
 **4. 已知边界与明确没做的**（主动说，比被问出来好）
 
 - **多人上限 4 人（Mesh），未实现 SFU**：超过 4 人时 Mesh 上行 N−1 路在弱网下会吃紧；SFU 架构、Simulcast 选层与房间调度已完成详细设计（`docs/multiparty-sfu-design.md`），未写代码。
-- **单实例部署，无多节点集群**：数据库挂了通话不断、进程被 `kill -9` 2.1 秒自愈均有演练数据；但整机故障仍为单点（分布式方案见 `docs/ha-scaling-design.md`）。
-- **慢客户端背压实测待补**：1 小时多人 Mesh 长稳已通过（稳态 RSS +0.13 MB、fd 零增长、585 万转发零错误）；256 KiB 慢客户端背压有代码判定，尚未用"故意不读数据"的客户端实测触发。
+- **单实例部署，无多节点集群**：数据库挂了通话不断、进程被 `kill -9` 2.1 秒自愈、慢客户端 281 ms 强制断连、1 小时 50×4 人长稳均有演练数据；但整机故障仍为单点（分布式方案见 `docs/ha-scaling-design.md`）。
 - **监控无 Grafana 大屏与告警推送**：Prometheus 只听 `127.0.0.1:9090`，当前通过 HTTP API 或 SSH 端口转发查看。

@@ -260,6 +260,7 @@ export AUTH_REQUIRED=true        # 默认 true；false = 退回匿名模式，�
 |---|---|---|
 | `JWT_SECRET` | 无 | **必填**（`AUTH_REQUIRED=true` 时）。HS256 密钥，≥32 字节，与 auth 服务共享 |
 | `AUTH_REQUIRED` | `true` | 是否要求 WebSocket 建连后先鉴权 |
+| `SIGNALING_LISTEN` | `0.0.0.0:8888` | 监听地址（格式 `ip:port`）；生产仅经 nginx 反代时推荐设为 `127.0.0.1:8888` |
 | `MAX_ROOM_PEERS` | `4` | 单房间在线人数上限，允许范围 `2~8`（超出范围回落默认值 4） |
 
 - HTTP/静态文件与 WebSocket 都在 **8888** 端口；直接访问 `http://<host>:8888/` 即可（局域网/本机调试用，非安全上下文，部分浏览器会禁用摄像头）。
@@ -422,6 +423,7 @@ node tools/e2e/e2e-fullstack.js <IP>          # 35 项接线检查
 | `node tools/e2e/graceful-restart.js <IP> 8888` | 重启服务端时客户端收到 `server_shutdown`、按提示重连、状态归零 | 6/6 |
 | `node tools/e2e/graceful-restart.js <IP> 8888 --hard` | 用 `SIGKILL` 模拟 OOM：客户端收不到通知，靠退避在 10 秒内恢复 | 5/5 |
 | `node tools/ops/pg-outage-drill.js <IP> 8888` | 数据库停机期间通话不断、`/api/health` 报 503、恢复后写路径回归 | 9/9 |
+| `node tools/ops/slow-client-drill.js <IP> 8888` | 暂停接收端 TCP 读取触发 256 KiB 背压水位：强制断开慢客户端、`slow_client` 计数 +1、发送端不受影响 | 8/8（281 ms 触发） |
 | `bash tools/ops/restore-drill.sh <IP>` | 把最新备份恢复到临时库并比对行数（不碰生产库） | 4 张表一致 |
 
 
@@ -483,12 +485,13 @@ node tools/load/loadtest.js --host <IP> --mode signaling \
 | `LOG_PAYLOAD` | 关 | 打开后把每条消息的完整 JSON 写进日志。排查协议问题时开，压测和生产保持关闭——默认只记 `type` 与长度 |
 | `STATS_TOKEN` | `install.sh` 生成 | `/stats` 的令牌；不配则只允许本机访问 |
 | `AUTH_REQUIRED` | `true` | 设为 `false` 退回匿名模式（不需要 `auth` 消息），用于回滚或本地调试 |
+| `SIGNALING_LISTEN` | `0.0.0.0:8888` | 监听地址（`ip:port`），生产推荐 `127.0.0.1:8888` 收口暴露面 |
 | `MAX_ROOM_PEERS` | `4` | 单房间在线人数上限（范围 `2~8`） |
 
 另外两个防护是硬编码的、不需要配置：
 
 - **单连接限流**：60 条/秒、突发 120（正常通话峰值约 10 条/秒）。超限回 `{"type":"error","code":"rate_limited"}` 并断开，计入 `errors.rate_limited`。
-- **慢客户端保护**：转发前检查对端发送缓冲，超过 256 KiB 说明它一直不读数据，直接断开并计入 `errors.slow_client`，避免内存被一个卡住的客户端拖爆。
+- **慢客户端保护**：转发与广播前检查对端发送缓冲，超过 256 KiB 说明它一直不读数据，立刻 `forceClose()` 断开并计入 `errors.slow_client`（已由 `tools/ops/slow-client-drill.js` 实测触发验证），避免内存被一个卡住的客户端拖爆。
 - **优雅下线**：收到 `SIGTERM`/`SIGINT`（`systemctl restart/stop` 就是发它）时，先给所有在线连接广播
   `{"type":"server_shutdown","retryAfterMs":3000}`，等 200 ms 让字节真正发出去再关闭。前端收到后显示
   「服务器正在重启，稍后自动重连…」，并按 `retryAfterMs` 重连（不走指数退避，因为服务端几秒就回来）。
@@ -633,7 +636,7 @@ WebSocket 文本帧，JSON，字段 `type` 区分。转发消息分为两类：
   万房间规模下 `list_rooms` 会成为新的扫描点；`setThreadNum(4)` 在 2 vCPU 机器上也没复测过。
 - **单实例部署，没有主备**：这台机器挂掉就整体不可用。数据库/进程级故障的爆炸半径已演练并且很小
   （见 `docs/ops-drills.md`），但"机器没了"只能靠重新部署 + 恢复备份，RTO 在分钟级。
-- **长稳已覆盖信令面，媒体面长跑未做**：已完成 15 分钟基线与 **1 小时 50×4 人 Mesh 完整长稳**（200 连接、585 万条转发，稳态 RSS +0.13 MB、fd 零增长、转发 P95 全程 0.1 ms、零错误，见 `docs/soak-report.md`）；但 256 KiB 慢客户端背压尚未做实测触发。
+- **长稳与背压均已实测通过**：已完成 15 分钟基线与 **1 小时 50×4 人 Mesh 完整长稳**（200 连接、585 万条转发，稳态 RSS +0.13 MB、fd 零增长、转发 P95 全程 0.1 ms、零错误，见 `docs/soak-report.md`），256 KiB 慢客户端背压也已实测验证（`slow-client-drill.js` 8/8，281 ms 强制断连）；媒体面长跑尚未单独执行。
 - **Prometheus 只在虚机本机可访问**（`127.0.0.1:9090`），没有 Grafana 大屏、没有告警推送：
   现在看监控要么 ssh 端口转发，要么 `curl` 它的 HTTP API。
 

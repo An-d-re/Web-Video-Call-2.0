@@ -15,6 +15,7 @@
 | 4 | 数据库停机 | `tools/ops/pg-outage-drill.js` | ✅ 9/9（Mesh 改造后复测通过） | 2026-12-01 |
 | 5 | 15 分钟长稳基线 | `tools/ops/soak-sample.sh` + `loadtest.js` | ✅ 稳态 RSS +0.11 MB、fd 零增长、错误 0（详 `docs/soak-report.md`） | 2026-11-22 |
 | 6 | 1 小时长稳（50×4 人 Mesh） | `tools/ops/soak-sample.sh` + `loadtest.js` | ✅ 稳态 60 分钟 RSS +0.13 MB、fd 零增长、585 万转发 P95 0.1 ms、错误 0 | 2026-12-01 |
+| 7 | 慢客户端背压断连 | `tools/ops/slow-client-drill.js` | ✅ 8/8（暂停读取后 281 ms 触发 256 KiB 水位 `forceClose()`，`slow_client` +1） | 2026-12-01 |
 
 ---
 
@@ -246,6 +247,42 @@ node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --mode signaling 
 
 ---
 
+## 6. 慢客户端背压断连（2026-12-01）
+
+**目的**：证明 256 KiB 发送缓冲背压保护**真的能工作**——当一个客户端卡死不再读取 TCP 数据时，服务端不会任由 `outputBuffer()` 无限膨胀拖垮内存，而是主动强制断开它并记账。
+
+**操作**
+
+```bash
+JWT_SECRET="$JWT_SECRET" STATS_TOKEN="$STATS_TOKEN" \
+  node tools/ops/slow-client-drill.js 192.168.220.128 8888
+```
+
+脚本做的事：Alice 与 Bob 入同一房间 → Bob 调用 `socket.pause()` 停止读 TCP → Alice 以 40 条/秒（低于 60 条/秒限流上限）持续发送 64 KiB 定向 `ice` → 验证服务端在水位超 256 KiB 时掐断 Bob、Alice 收到 `peer_left(disconnect)` 且自身不断线、`/stats` 与 `/metrics` 的 `slow_client` 同步 +1。
+
+**实际**
+
+```
+== 慢客户端背压演练：192.168.220.128:8888 ==
+  PASS  演练前 /stats 与 /metrics 可读
+  PASS  演练前双方已在同一房间（收到 peer_joined）
+==> 暂停 Bob 的 TCP 读取（socket.pause），Alice 以 40 条/秒发送 64 KiB 定向消息
+    已发 9 条（约 0.6 MiB），耗时 281 ms
+  PASS  慢客户端被服务端强制断开，发送端收到 peer_left(disconnect)
+  PASS  发送端自身保持在线（未被误伤断开）
+  PASS  /stats 的 errors.slow_client 精确增加（背压计数已记录）
+  PASS  /stats 的 errors.rate_limited 未增加（确实是背压触发而非限流）
+  PASS  /metrics 的 webrtc_errors_total{code="slow_client"} 同步增加
+  PASS  演练结束后房间归零且服务端 RSS 未失控（增长 < 15 MB）
+合计: 8 通过, 0 失败
+```
+
+**演练挖出的真实 Bug**：原代码检测到慢客户端时调用的是 `target->shutdown()`。但 muduo 的 `shutdown()` 只在 `outputBuffer` 发完后才关闭写端——对端卡死不读时缓冲永远发不完，连接根本断不掉！演练前审计发现后已改为 `target->forceClose()`（配合 `ConnContext.slowClosed` 原子标记防重复记账），实测 281 ms 立刻断连释放内存。
+
+**结论**：单条卡死的慢连接会在几百毫秒内被精准隔离，不会影响同房正常发送端，也不会拖垮进程内存。
+
+---
+
 ## 变更记录
 
 | 日期 | 变更 | 验证 | 回滚 |
@@ -255,4 +292,4 @@ node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --mode signaling 
 | 2026-11-20 | 阶段二：房间索引、日志降档、限流/背压、优雅下线 | 30/30、34/34、33/33、6/6 | 回滚二进制 |
 | 2026-11-21 | 阶段四：设备切换、质量面板、聊天、移动端 | 33/33、57/57、62/62 | 回滚 `static/` |
 | 2026-11-22 | 阶段五：`/metrics`、Prometheus、每日备份、15 分钟长稳 | 36/36、34/34、57/57、6/6、5/5、9/9、恢复演练通过、15 分钟长稳通过 | 卸载 prometheus / `--no-backup` 重跑 |
-| 2026-12-01 | 多人 Mesh（3~4 人多对端 + 定向转发 + 扇出）、压测与网关适配、1 小时多人长稳 | `ws-smoke` 52/52、`fullstack` 35/35、`browser-e2e` 57/57、`--relay` 62/62、`mesh-e2e` 24/24、`graceful-restart` 6/6、`pg-outage` 9/9、**1 小时 50×4 人长稳通过（+0.13 MB / 0 错误）** | 回滚 `server` 二进制与 `static/` |
+| 2026-12-01 | 多人 Mesh、P0 安全/前端修复、1 小时多人长稳、P1 `ConnContext` 去 4 把全局锁 + 慢客户端 `forceClose()` + `SIGNALING_LISTEN` | `ws-smoke` 54/54、`fullstack` 35/35、`browser-e2e` 57/57、`--relay` 62/62、`mesh-e2e` 26/26、`graceful-restart` 6/6、`pg-outage` 9/9、`slow-client` **8/8**、1 小时 50×4 人长稳通过、400 连接压测 0 错误 | 回滚 `server` 二进制与 `static/` |

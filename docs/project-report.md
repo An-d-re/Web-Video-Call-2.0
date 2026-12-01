@@ -254,7 +254,7 @@ A                            signaling                        B（后进者）
 | G4 | 座位接管 | 🔨 | P0 | `reconnectToken` 让断线客户端在新节点抢回座位 |
 | G5 | 优雅下线 | 🟡 单机版已做 | P0 | SIGTERM → 广播 `server_shutdown` + `retryAfterMs` → 关闭 → 客户端按提示重连（`graceful-restart.js` 6/6）；集群版还差"拒绝新入房 → 客户端换节点" |
 | G6 | 可观测性 | 🟡 单机版已做 | P0 | 已导出 `/metrics`（Prometheus 文本）+ 只读 `/stats`（JSON），装了 Prometheus 每 15 秒抓取、保留 7 天；仍缺 Grafana 大屏与告警推送 |
-| G7 | 背压与限流 | 🟡 单机版已做 | P0 | 已有 256 KiB 发送缓冲水位（断开慢客户端）与每连接 60 条/秒令牌桶；"丢 ICE 候选"这类降级、每 IP 限流、慢客户端实测仍待做 |
+| G7 | 背压与限流 | 🟡 单机版已做 | P0 | 已有 256 KiB 发送缓冲水位（`forceClose()` 强制断开慢客户端，已由 `slow-client-drill.js` 8/8 实测验证）与每连接 60 条/秒令牌桶；"丢 ICE 候选"降级与每 IP 限流留到集群阶段 |
 
 | G8 | SFU 故障重分配 | 🔨 | P1 | 节点挂掉后房间重新调度，客户端重新发布 |
 | G9 | 拓扑自适应 | 💡 | P2 | ≤2 人走 P2P（零媒体成本），>2 人走 SFU |
@@ -407,14 +407,15 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 |---|---|
 | C++ 信令编译 | `-Wall` 下 **0 告警**；`server` 153 KB、`jwt_selftest` 38 KB |
 | JWT 跨语言一致性 | `./jwt_selftest tests/jwt_vectors.json` **11/11**（C++ 验 Go 签的令牌） |
-| 信令协议状态机 | `tools/e2e/ws-smoke.js` **52/52**（鉴权超时、凭证类型隔离、4 人容量上限、`joined` 名单与 ICE 签发、定向转发 `to/from` 防冒名、扇出、`bye`/`leave_room` 释放座位、TURN 临时凭据、`/stats` 与 `/metrics`、限流、聊天截断） |
+| 信令协议状态机 | `tools/e2e/ws-smoke.js` **54/54**（鉴权超时、凭证类型隔离、4 人容量上限、`joined` 名单与 ICE 签发、定向转发 `to/from` 防冒名、扇出、`bye`/`leave_room` 释放座位、1 MiB 帧/分片防 DoS、TURN 临时凭据、`/stats` 与 `/metrics`、限流、聊天截断） |
 | 全栈接线 | `tools/e2e/e2e-fullstack.js` **35/35**（nginx 反代 + Go + PostgreSQL + wss 升级 + 建房/密码/解散 + 新协议入房/定向转发） |
 | 1:1 真实浏览器通话 | `tools/e2e/browser-e2e.js` **57/57**（Edge + 假摄像头：ICE connected、双向画面、屏幕共享切换、质量面板、聊天收发与 XSS 转义、设备热切换不重协商、390×844 手机布局、挂断走通） |
-| 3 人 Mesh 真实浏览器通话 | `tools/e2e/mesh-e2e.js` **24/24**（3 个独立 Edge 实例依次进加密房、三方各建 2 条连接互见两路画面、房间聊天、第 3 人离开后宫格自动收掉） |
+| 3 人 Mesh 真实浏览器通话 | `tools/e2e/mesh-e2e.js` **26/26**（3 个独立 Edge 实例依次进加密房、三方各建 2 条连接互见两路画面、房间聊天、主对端离场自动提升接管无冻帧） |
 | TURN 中继 | `browser-e2e.js --relay` **62/62**（Mesh 改造后复测通过）：强制 `iceTransportPolicy: 'relay'`，两端选中的 `candidate-pair` 都是 `relay` 候选，画面与声音正常 |
-| 优雅下线 | `tools/e2e/graceful-restart.js` **6/6**（Mesh 改造后复测通过）：`systemctl restart` 时在线客户端收到 `server_shutdown`（带 `retryAfterMs`），按提示重连成功，重启后房间与计数归零 |
+| 优雅下线 | `tools/e2e/graceful-restart.js` **6/6**（Mesh 与 `ConnContext` 改造后复测通过）：`systemctl restart` 时在线客户端收到 `server_shutdown`（带 `retryAfterMs`），按提示重连成功，重启后房间与计数归零 |
 | 进程被强杀 | `graceful-restart.js --hard` **5/5**：`SIGKILL` 模拟 OOM，客户端收不到任何通知，靠指数退避 **2.1 秒**重连成功，重启后房间归零 |
 | 数据库停机 | `tools/ops/pg-outage-drill.js` **9/9**（Mesh 改造后复测通过）：停 PG 期间通话不断、定向信令照常转发、`/api/health` 返回 503 `db=down`、登录 5xx 不假装成功；恢复后写路径回归、原连接全程没掉线 |
+| 慢客户端背压 | `tools/ops/slow-client-drill.js` **8/8**：接收端暂停读 TCP，发送端 281 ms 内触发 256 KiB 水位，服务端 `forceClose()` 精准断开慢客户端、`slow_client` 计数同步 +1、发送端不受影响且 RSS 平稳 |
 | 备份可用性 | `tools/ops/restore-drill.sh` 通过：最新 dump 恢复到临时库，`users/rooms/room_members/auth_tokens` 四表行数完全一致（83/35/69/170） |
 | 监控 | `/metrics` 通过 `promtool check metrics`；Prometheus 两个 target `up`，`webrtc_connections` 可查询；监听地址收回 `127.0.0.1:9090` |
 | 媒体路径 | 同网段 P2P 直连（`host` 候选即打通）；跨网段走 coturn（`use-auth-secret` + 每次通话现签凭据，TTL 7200 秒） |
@@ -428,10 +429,10 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 | 项 | 现状 |
 |---|---|
 | 并发上限 | 已测到 2000 连接（客户端单进程先成为瓶颈）；多进程压测客户端后可继续上探，单机安全区按 2000~4000 连接规划 |
-| 长稳 | **已完成 15 分钟基线 + 1 小时多人 Mesh 完整版**（`docs/soak-report.md`），无内存/fd 泄漏与延迟漂移；慢客户端背压实测与 3 人浏览器媒体长跑仍为可选补充 |
+| 长稳 | **已完成 15 分钟基线 + 1 小时多人 Mesh 完整版**（`docs/soak-report.md`），无内存/fd 泄漏与延迟漂移；3 人浏览器媒体长跑仍为可选补充 |
 | 可观测性 | 已有 `/metrics`（Prometheus 文本，按规范的 `_seconds`/`_bytes` 基本单位）+ `/stats`（JSON），Prometheus 每 15 秒抓取、保留 7 天、只听 loopback；**仍缺** Grafana 大屏、告警推送、日志集中 |
-| 故障恢复 | 已有三次演练（备份恢复、`SIGKILL`、数据库停机），爆炸半径已量化；**仍缺**机器级故障（整机宕机）与多实例切换——单实例部署，机器没了就是全挂 |
-| 已知性能隐患 | **7 个全局 map + 7 把互斥锁**（clients / auth / rooms / bye / frame_buffers / raw_buffer / heartbeat，其中身份表已分 16 片）；房间查找已改为 `conn → roomId` 索引（转发 P99 2.5 ms→0.25 ms）；`conn->send()` 已有 256 KiB 背压判定与 60 条/秒限流，但**慢客户端还没实测触发过**；payload 日志已默认关闭（`LOG_PAYLOAD=1` 打开） |
+| 故障恢复 | 已有五次演练（备份恢复、优雅下线、`SIGKILL`、数据库停机、慢客户端背压），爆炸半径已量化；**仍缺**机器级故障（整机宕机）与多实例切换——单实例部署，机器没了就是全挂 |
+| 锁与性能结构 | 原 7 把全局锁已通过 muduo `TcpConnection::setContext(ConnContext)` 消除 4 把（`rawBuffer`/`frameState`/`byeProcessed` 所属 IO 线程无锁，`pongPending`/`slowClosed` 原子无锁），仅保留房间锁、在线集合锁与 16 分片身份锁；房间查找已建 `conn → roomId` 索引（转发 P99 2.5 ms→0.25 ms）；256 KiB 背压已由 `slow-client-drill.js` 8/8 实测通过；`SIGNALING_LISTEN` 支持按需收口为 `127.0.0.1:8888` |
 
 
 ---
