@@ -68,7 +68,7 @@ message(STATUS "muduo 头文件: ${MUDUO_INCLUDE_DIR}")
 # muduo_net 依赖 zlib（ZlibStream）；静态链接时需要显式带上
 find_package(ZLIB QUIET)
 
-add_executable(server server.cpp jwt_verify.cpp)
+add_executable(server server.cpp jwt_verify.cpp ws_codec.cpp metrics.cpp)
 
 target_include_directories(server PRIVATE
   ${CMAKE_SOURCE_DIR}

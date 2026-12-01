@@ -27,7 +27,9 @@
 
 | 路径 | 说明 |
 |---|---|
-| `server.cpp` | 信令服务器（muduo + jsoncpp + OpenSSL）：房间管理、信令转发、JWT 鉴权 |
+| `server.cpp` | 信令服务器主程序（muduo + jsoncpp）：连接生命周期、房间管理、定向转发/扇出、JWT 鉴权接入 |
+| `ws_codec.h` / `ws_codec.cpp` | WebSocket（RFC 6455）编解码：握手 Accept、解帧（1 MiB 上限防 DoS）、组帧与 TURN HMAC-SHA1 |
+| `metrics.h` / `metrics.cpp` | 运行指标模块：无锁延迟直方图、`/proc/self` RSS/fd 采集、`/stats` JSON 与 `/metrics` Prometheus 输出 |
 | `jwt_verify.h` / `jwt_verify.cpp` | JWT（HS256）验签，只依赖 OpenSSL + jsoncpp，不依赖 muduo |
 | `tests/jwt_selftest.cpp` | JWT 验签的跨语言自检程序（对照 Go 生成的向量） |
 | `tests/jwt_vectors.json` | 由 `auth/vectors_test.go` 生成，勿手改 |
@@ -37,7 +39,7 @@
 | `tools/ops/` | 运维演练：备份恢复校验、数据库停机演练、长稳采样器 |
 | `auth/` | 认证服务（Go + PostgreSQL）：注册/登录/刷新/登出 |
 | `db/` | 数据库迁移脚本 |
-| `static/index.html` | 前端单页（内联 CSS/JS），含 WebRTC 协商、房间 UI |
+| `static/index.html` + `static/css/app.css` | 零构建前端页面（WebRTC Mesh 协商、多对端独立 ICE 重启、房间 UI）与抽离的样式表 |
 | `CMakeLists.txt` | 构建脚本（`server` 与 `jwt_selftest` 两个目标） |
 | `turn_config.json` | ICE 服务器配置，**含明文凭据，不入库**（模板见下） |
 | `turn_config.example.json` | 上者的模板 |
@@ -100,7 +102,7 @@ cmake --build build -j$(nproc)
 不想用 CMake 也可以直接一条命令：
 
 ```bash
-g++ -std=c++17 -O2 -D_GNU_SOURCE -I. server.cpp jwt_verify.cpp -o server \
+g++ -std=c++17 -O2 -D_GNU_SOURCE -I. server.cpp jwt_verify.cpp ws_codec.cpp metrics.cpp -o server \
     -lmuduo_net -lmuduo_base -ljsoncpp -lssl -lcrypto -lpthread -lz
 ```
 

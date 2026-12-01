@@ -26,16 +26,13 @@
 #include <fcntl.h>
 #include <signal.h>
 
-#include <openssl/sha.h>
-#include <openssl/hmac.h>
-#include <openssl/bio.h>
-#include <openssl/buffer.h>
-#include <openssl/evp.h>
 #include <openssl/crypto.h>
 
 #include <json/json.h>
 
 #include "jwt_verify.h"
+#include "metrics.h"
+#include "ws_codec.h"
 
 using namespace muduo;
 using namespace muduo::net;
@@ -258,13 +255,6 @@ void SetConnRoomLocked(const TcpConnectionPtr& conn, const std::string& roomId) 
     if (it != shard.map.end()) it->second.roomId = roomId;
 }
 
-// WebSocket 帧分片缓冲：单连接内累积跨帧分片
-struct WsFrameState {
-    std::string buffer;       // 已累积的 payload 数据
-    uint8_t opcode = 0;       // 首帧的 opcode（0x1=text, 0x2=binary）
-    bool fragmenting = false; // 是否正在接收分片
-};
-
 // 连接级上下文：通过 muduo TcpConnection::setContext 挂到每条连接上。
 // 取代原 g_raw_buffer / g_frame_buffers / g_bye_processed / g_pong_pending
 // 四张全局表与四把全局互斥锁：
@@ -300,45 +290,6 @@ const std::unordered_map<std::string, std::string> CONTENT_TYPE = {
     {".gif", "image/gif"},
     {".ico", "image/x-icon"}
 };
-
-// ========== Base64 编码 ==========
-std::string base64Encode(const unsigned char* buffer, size_t length) {
-    BIO *bio = BIO_new(BIO_s_mem());
-    BIO *b64 = BIO_new(BIO_f_base64());
-    BIO_set_flags(b64, BIO_FLAGS_BASE64_NO_NL);
-    BIO_push(b64, bio);
-    BIO_write(b64, buffer, length);
-    BIO_flush(b64);
-    BUF_MEM *bufferPtr;
-    BIO_get_mem_ptr(bio, &bufferPtr);
-    BIO_set_close(bio, BIO_NOCLOSE);
-    BIO_free_all(b64);
-    return std::string(bufferPtr->data, bufferPtr->length);
-}
-
-// ========== WebSocket 握手密钥计算 ==========
-std::string calcWsAcceptKey(const std::string& key) {
-    const std::string magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-    std::string combined = key + magic;
-    unsigned char hash[SHA_DIGEST_LENGTH];
-    SHA1((const unsigned char*)combined.c_str(), combined.size(), hash);
-    return base64Encode(hash, SHA_DIGEST_LENGTH);
-}
-
-// ========== HMAC-SHA1 + Base64（coturn 的 TURN REST API 凭据格式）==========
-// coturn 配 use-auth-secret + static-auth-secret 后，校验规则是：
-//   username   = "<过期时间戳(秒)>:<任意标识>"
-//   credential = base64( HMAC-SHA1( static-auth-secret, username ) )
-// 所以这里只需要共享密钥，不用把长期账号发给浏览器。
-std::string hmacSha1Base64(const std::string& key, const std::string& data) {
-    unsigned char digest[EVP_MAX_MD_SIZE];
-    unsigned int digestLen = 0;
-    HMAC(EVP_sha1(),
-         key.data(), static_cast<int>(key.size()),
-         reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-         digest, &digestLen);
-    return base64Encode(digest, digestLen);
-}
 
 // ========== 文件操作 ==========
 bool fileExists(const std::string& path) {
@@ -384,124 +335,11 @@ std::string TruncateUtf8(const std::string& s, size_t maxChars) {
     return s.substr(0, i);
 }
 
-// ========== 运行指标（/stats）==========
-// 设计原则：热路径只做原子自增 + 一次取时间戳，不加锁、不拼字符串。
-// 采样接口（GET /stats）才去读 map 的大小、读 /proc，这些都不在消息路径上。
+// ========== 运行指标接入（实现见 metrics.h / metrics.cpp）==========
 // STATS_TOKEN 未配置时只允许 loopback 访问；配置后必须带 ?token= 才返回数据。
 std::string g_stats_token;
-// 是否把消息原文（SDP / ICE 候选 / 状态）打进日志。
-// 默认关：一是热路径上每条消息都拼一次 payload 日志很贵，二是 SDP 里带着
-// 内网 IP 和候选地址，没必要长期留在磁盘上。排查时用 LOG_PAYLOAD=1 重启打开。
+// 是否把消息原文（SDP / ICE 候选 / 状态）打进日志。默认关，排查时用 LOG_PAYLOAD=1 打开。
 bool g_log_payload = false;
-const int64_t g_startedAtSec = static_cast<int64_t>(::time(nullptr));
-
-enum MsgKind {
-    kMsgAuth = 0, kMsgJoinRoom, kMsgOffer, kMsgAnswer, kMsgIce,
-    kMsgBye, kMsgLeaveRoom, kMsgVideoMute, kMsgMicMute, kMsgListRooms,
-    kMsgChat, kMsgOther, kMsgKindCount
-};
-
-// 静态存储期对象在 main() 之前被零初始化，因此不需要显式构造。
-std::atomic<uint64_t> g_msg_count[kMsgKindCount];
-
-enum ErrKind {
-    kErrAuthFail = 0, kErrAuthTimeout, kErrRoomFull, kErrInvalidRoomToken,
-    kErrBadJson, kErrRateLimited, kErrSlowClient, kErrKindCount
-};
-std::atomic<uint64_t> g_err_count[kErrKindCount];
-
-// 指标名只写一份：/stats 的 JSON 键与 /metrics 的 label 值都用这里，
-// 否则两处各写一套字符串，加一个消息类型时很容易只改一处。
-const char* const kMsgNames[kMsgKindCount] = {
-    "auth", "join_room", "offer", "answer", "ice",
-    "bye", "leave_room", "video_mute", "mic_mute", "list_rooms",
-    "chat", "other"};
-const char* const kErrNames[kErrKindCount] = {
-    "auth_fail", "auth_timeout", "room_full", "invalid_room_token", "bad_json",
-    "rate_limited", "slow_client"};
-
-// 延迟直方图：固定分桶，分位数按桶上界估算（误差不超过桶宽）。
-// 为什么不用记录所有样本：压测时每秒上万条消息，存样本会把内存吃光。
-const uint64_t kLatBucketUs[] = {100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000};
-const int kLatBucketCount = 10;  // 前 9 个是上界，最后一个是 "> 50ms"
-
-struct LatencyHist {
-    std::atomic<uint64_t> buckets[kLatBucketCount];
-    std::atomic<uint64_t> count;
-    std::atomic<uint64_t> maxUs;
-
-    LatencyHist() : count(0), maxUs(0) {
-        for (int i = 0; i < kLatBucketCount; ++i) buckets[i].store(0);
-    }
-
-    void add(uint64_t us) {
-        int i = 0;
-        while (i < kLatBucketCount - 1 && us > kLatBucketUs[i]) ++i;
-        buckets[i].fetch_add(1, std::memory_order_relaxed);
-        count.fetch_add(1, std::memory_order_relaxed);
-        uint64_t cur = maxUs.load(std::memory_order_relaxed);
-        while (us > cur && !maxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {
-        }
-    }
-
-    // p 为 0~100 的百分位；没有样本时返回 0。
-    uint64_t percentile(double p) const {
-        const uint64_t total = count.load(std::memory_order_relaxed);
-        if (total == 0) return 0;
-        uint64_t target = static_cast<uint64_t>(total * p / 100.0);
-        if (target == 0) target = 1;
-        uint64_t cum = 0;
-        for (int i = 0; i < kLatBucketCount; ++i) {
-            cum += buckets[i].load(std::memory_order_relaxed);
-            if (cum >= target) {
-                // 最后一桶没有上界，用已观测到的最大值代替
-                if (i == kLatBucketCount - 1) return maxUs.load(std::memory_order_relaxed);
-                return kLatBucketUs[i];
-            }
-        }
-        return maxUs.load(std::memory_order_relaxed);
-    }
-};
-
-// 只测两条关键路径：入房处理、消息转发。给每条消息都取时间戳的话，
-// 测出来的就是测量本身的开销了。
-LatencyHist g_lat_join_room;
-LatencyHist g_lat_forward;
-
-uint64_t NowUs() {
-    using namespace std::chrono;
-    return static_cast<uint64_t>(
-        duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
-}
-
-// RAII：离开作用域（包括 continue / return）时自动记一条耗时，
-// 这样入房分支里多个提前 return 的地方不用逐个补。
-class LatencyTimer {
-public:
-    explicit LatencyTimer(LatencyHist& h) : hist_(h), startUs_(NowUs()) {}
-    ~LatencyTimer() { hist_.add(NowUs() - startUs_); }
-    LatencyTimer(const LatencyTimer&) = delete;
-    LatencyTimer& operator=(const LatencyTimer&) = delete;
-
-private:
-    LatencyHist& hist_;
-    uint64_t startUs_;
-};
-
-MsgKind MsgKindOf(const std::string& type) {
-    if (type == "auth") return kMsgAuth;
-    if (type == "join_room") return kMsgJoinRoom;
-    if (type == "offer") return kMsgOffer;
-    if (type == "answer") return kMsgAnswer;
-    if (type == "ice") return kMsgIce;
-    if (type == "bye") return kMsgBye;
-    if (type == "leave_room") return kMsgLeaveRoom;
-    if (type == "video_mute") return kMsgVideoMute;
-    if (type == "mic_mute") return kMsgMicMute;
-    if (type == "list_rooms") return kMsgListRooms;
-    if (type == "chat") return kMsgChat;
-    return kMsgOther;
-}
 
 // 从 "/stats?a=1&token=xyz" 里取 query 参数（值不做 URL 解码：token 用 base64 字母表）
 std::string queryParam(const std::string& path, const std::string& key) {
@@ -522,224 +360,36 @@ std::string queryParam(const std::string& path, const std::string& key) {
     return "";
 }
 
-double readRssMb() {
-    std::ifstream f("/proc/self/statm");
-    long totalPages = 0, residentPages = 0;
-    if (!(f >> totalPages >> residentPages)) return 0.0;
-    const long pageKb = ::sysconf(_SC_PAGESIZE) / 1024;
-    return static_cast<double>(residentPages) * static_cast<double>(pageKb) / 1024.0;
-}
-
-int countOpenFds() {
-    DIR* d = ::opendir("/proc/self/fd");
-    if (!d) return -1;
-    int n = 0;
-    while (struct dirent* e = ::readdir(d)) {
-        if (e->d_name[0] != '.') ++n;
-    }
-    ::closedir(d);
-    return n - 1;  // 减去 opendir 自己占的那个 fd
-}
-
-Json::Value histJson(const LatencyHist& h) {
-    Json::Value v;
-    v["p50"] = static_cast<Json::UInt64>(h.percentile(50));
-    v["p95"] = static_cast<Json::UInt64>(h.percentile(95));
-    v["p99"] = static_cast<Json::UInt64>(h.percentile(99));
-    v["max"] = static_cast<Json::UInt64>(h.maxUs.load(std::memory_order_relaxed));
-    v["samples"] = static_cast<Json::UInt64>(h.count.load(std::memory_order_relaxed));
-    return v;
-}
-
-// 把计数与直方图清零，用于压测时"只看这一轮"。
-// 只在 /stats?reset=1 且鉴权通过时调用；计数器是原子变量，并发下个别消息可能记到
-// 清零前的桶里，这个精度对压测足够，所以不额外加锁。
-void resetStats() {
-    for (int i = 0; i < kMsgKindCount; ++i) g_msg_count[i].store(0, std::memory_order_relaxed);
-    for (int i = 0; i < kErrKindCount; ++i) g_err_count[i].store(0, std::memory_order_relaxed);
-    for (int i = 0; i < kLatBucketCount; ++i) {
-        g_lat_join_room.buckets[i].store(0, std::memory_order_relaxed);
-        g_lat_forward.buckets[i].store(0, std::memory_order_relaxed);
-    }
-    g_lat_join_room.count.store(0, std::memory_order_relaxed);
-    g_lat_join_room.maxUs.store(0, std::memory_order_relaxed);
-    g_lat_forward.count.store(0, std::memory_order_relaxed);
-    g_lat_forward.maxUs.store(0, std::memory_order_relaxed);
-}
-
-// 汇总当前运行状态。会短暂持锁读 map 大小——这条路径每秒最多被调用几次，
-// 与消息热路径无关，所以直接加锁是可接受的。
-Json::Value statsJson() {
-    Json::Value root;
-    root["uptimeSeconds"] = static_cast<Json::Int64>(::time(nullptr) - g_startedAtSec);
-    root["pid"] = static_cast<Json::Int>(::getpid());
-
-    size_t wsCount = 0;
+// 采集连接与房间瞬时快照，供 /stats 与 /metrics 共用（不在消息热路径上）
+MetricsSnapshot collectMetricsSnapshot() {
+    MetricsSnapshot snap;
     {
         std::lock_guard<std::mutex> lock(g_clients_mutex);
-        wsCount = g_ws_clients.size();
+        snap.wsCount = g_ws_clients.size();
     }
-    size_t authedCount = 0;
     for (int i = 0; i < kAuthShards; ++i) {
         std::lock_guard<std::mutex> lock(g_auth_shards[i].mutex);
         for (const auto& kv : g_auth_shards[i].map) {
-            if (kv.second.authenticated) ++authedCount;
+            if (kv.second.authenticated) ++snap.authedCount;
         }
     }
-    root["connections"]["ws"] = static_cast<Json::UInt>(wsCount);
-    root["connections"]["authed"] = static_cast<Json::UInt>(authedCount);
-    root["connections"]["unauthenticated"] =
-        static_cast<Json::UInt>(wsCount > authedCount ? wsCount - authedCount : 0);
-
-    size_t roomTotal = 0, roomFull = 0, roomMembers = 0;
     {
         std::lock_guard<std::mutex> lock(g_rooms_mutex);
-        roomTotal = g_rooms.size();
+        snap.roomTotal = g_rooms.size();
         for (const auto& kv : g_rooms) {
-            roomMembers += kv.second.size();
-            if (kv.second.size() >= 2) ++roomFull;
+            snap.roomMembers += kv.second.size();
+            if (kv.second.size() >= 2) ++snap.roomFull;
         }
     }
-    root["rooms"]["total"] = static_cast<Json::UInt>(roomTotal);
-    root["rooms"]["full"] = static_cast<Json::UInt>(roomFull);
-    root["rooms"]["members"] = static_cast<Json::UInt>(roomMembers);
-
-    for (int i = 0; i < kMsgKindCount; ++i) {
-        root["messages"][kMsgNames[i]] = static_cast<Json::UInt64>(
-            g_msg_count[i].load(std::memory_order_relaxed));
-    }
-
-    for (int i = 0; i < kErrKindCount; ++i) {
-        root["errors"][kErrNames[i]] = static_cast<Json::UInt64>(
-            g_err_count[i].load(std::memory_order_relaxed));
-    }
-
-    root["latencyUs"]["join_room"] = histJson(g_lat_join_room);
-    root["latencyUs"]["forward"] = histJson(g_lat_forward);
-
-    root["resources"]["rssMb"] = readRssMb();
-    root["resources"]["fds"] = static_cast<Json::Int>(countOpenFds());
-    return root;
+    return snap;
 }
 
-// ========== Prometheus 指标输出 ==========
-// 与 /stats 同源，只是换成了 exposition 文本格式（text/plain; version=0.0.4）。
-// 为什么不直接把 JSON 转过去：JSON 里分位数是嵌套结构（"p95": 250），
-// 而 Prometheus 要求每个分位是独立的一条时序、用 quantile label 区分，
-// 所以这里单独拼一份文本，顺便把每个指标的 HELP/TYPE 写清楚。
-//
-// 刻意不提供 reset：counter 一旦被清零就违反单调性，采集端的 rate()/increase()
-// 会算出负数。压测要"只看这一轮"请用 /stats?reset=1 —— 那是给人看的，不是给采集器看的。
-std::string fmtMetricValue(double v, int precision) {
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "%.*f", precision, v);
-    return std::string(buf);
+Json::Value statsJson() {
+    return buildStatsJson(collectMetricsSnapshot());
 }
 
 std::string metricsText() {
-    // 先把数字取成快照，保证同一个响应里各条时序是同一时刻的读数。
-    // 这里会短暂持几把锁：采集间隔通常是 15s，与消息热路径无关，可以接受。
-    size_t wsCount = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_clients_mutex);
-        wsCount = g_ws_clients.size();
-    }
-    size_t authedCount = 0;
-    for (int i = 0; i < kAuthShards; ++i) {
-        std::lock_guard<std::mutex> lock(g_auth_shards[i].mutex);
-        for (const auto& kv : g_auth_shards[i].map) {
-            if (kv.second.authenticated) ++authedCount;
-        }
-    }
-    size_t roomTotal = 0, roomFull = 0, roomMembers = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_rooms_mutex);
-        roomTotal = g_rooms.size();
-        for (const auto& kv : g_rooms) {
-            roomMembers += kv.second.size();
-            if (kv.second.size() >= 2) ++roomFull;
-        }
-    }
-    const int64_t uptime = static_cast<int64_t>(::time(nullptr)) - g_startedAtSec;
-
-    std::ostringstream out;
-    out << "# HELP webrtc_uptime_seconds 服务启动至今的秒数\n"
-           "# TYPE webrtc_uptime_seconds gauge\n"
-           "webrtc_uptime_seconds " << uptime << "\n";
-
-    out << "# HELP webrtc_connections 当前连接数（按鉴权状态区分）\n"
-           "# TYPE webrtc_connections gauge\n"
-           "webrtc_connections{state=\"ws\"} " << wsCount << "\n"
-           "webrtc_connections{state=\"authed\"} " << authedCount << "\n"
-           "webrtc_connections{state=\"unauthenticated\"} "
-        << (wsCount > authedCount ? wsCount - authedCount : 0) << "\n";
-
-    out << "# HELP webrtc_rooms 当前房间数\n"
-           "# TYPE webrtc_rooms gauge\n"
-           "webrtc_rooms{state=\"total\"} " << roomTotal << "\n"
-           "webrtc_rooms{state=\"full\"} " << roomFull << "\n";
-
-    out << "# HELP webrtc_room_members 所有房间里的成员总数（一个人只算一次）\n"
-           "# TYPE webrtc_room_members gauge\n"
-           "webrtc_room_members " << roomMembers << "\n";
-
-    out << "# HELP webrtc_messages_total 收到的信令消息数（按类型）\n"
-           "# TYPE webrtc_messages_total counter\n";
-    for (int i = 0; i < kMsgKindCount; ++i) {
-        out << "webrtc_messages_total{type=\"" << kMsgNames[i] << "\"} "
-            << g_msg_count[i].load(std::memory_order_relaxed) << "\n";
-    }
-
-    out << "# HELP webrtc_errors_total 错误计数（按错误码）\n"
-           "# TYPE webrtc_errors_total counter\n";
-    for (int i = 0; i < kErrKindCount; ++i) {
-        out << "webrtc_errors_total{code=\"" << kErrNames[i] << "\"} "
-            << g_err_count[i].load(std::memory_order_relaxed) << "\n";
-    }
-
-    const std::pair<const char*, const LatencyHist*> paths[] = {
-        {"join_room", &g_lat_join_room},
-        {"forward", &g_lat_forward}
-    };
-
-    // 命名遵循 Prometheus 的约定：单位用基本单位（秒/字节），不用 us、mb 这种缩写，
-    // 也不把 quantile 当普通 label 用（那是 summary/histogram 专用，promtool 会报错）。
-    out << "# HELP webrtc_latency_seconds 处理延迟分位（秒，按直方图桶上界估算）\n"
-           "# TYPE webrtc_latency_seconds gauge\n";
-    for (const auto& p : paths) {
-        out << "webrtc_latency_seconds{path=\"" << p.first << "\",stat=\"p50\"} "
-            << fmtMetricValue(p.second->percentile(50) / 1e6, 6) << "\n"
-            << "webrtc_latency_seconds{path=\"" << p.first << "\",stat=\"p95\"} "
-            << fmtMetricValue(p.second->percentile(95) / 1e6, 6) << "\n"
-            << "webrtc_latency_seconds{path=\"" << p.first << "\",stat=\"p99\"} "
-            << fmtMetricValue(p.second->percentile(99) / 1e6, 6) << "\n";
-    }
-
-    out << "# HELP webrtc_latency_seconds_max 处理延迟的最大值（秒）\n"
-           "# TYPE webrtc_latency_seconds_max gauge\n";
-    for (const auto& p : paths) {
-        out << "webrtc_latency_seconds_max{path=\"" << p.first << "\"} "
-            << fmtMetricValue(
-                   p.second->maxUs.load(std::memory_order_relaxed) / 1e6, 6) << "\n";
-    }
-
-    out << "# HELP webrtc_latency_samples 延迟统计的样本数\n"
-           "# TYPE webrtc_latency_samples gauge\n";
-    for (const auto& p : paths) {
-        out << "webrtc_latency_samples{path=\"" << p.first << "\"} "
-            << p.second->count.load(std::memory_order_relaxed) << "\n";
-    }
-
-    out << "# HELP webrtc_resident_memory_bytes 进程常驻内存（字节）\n"
-           "# TYPE webrtc_resident_memory_bytes gauge\n"
-           "webrtc_resident_memory_bytes "
-        << static_cast<uint64_t>(readRssMb() * 1024.0 * 1024.0) << "\n";
-
-    out << "# HELP webrtc_open_fds 当前打开的文件描述符数\n"
-           "# TYPE webrtc_open_fds gauge\n"
-           "webrtc_open_fds " << countOpenFds() << "\n";
-
-    return out.str();
+    return buildMetricsText(collectMetricsSnapshot());
 }
 
 // /stats 的访问控制：
@@ -833,77 +483,7 @@ Json::Value buildIceServers(const ConnAuth& auth) {
     return out;
 }
 
-// ========== WebSocket 帧解析（支持分片） ==========
-struct ParsedFrame {
-    std::string payload;
-    uint8_t opcode = 0;
-    bool fin = true;
-    bool valid = false;
-    bool tooLarge = false;
-    size_t consumed = 0;  // 该帧消耗的原始字节数（含头部和mask）
-};
-
-// 单帧、分片重组总长与单连接原始字节缓冲统一限制在 1 MiB（正常 SDP/ICE 仅几 KB），
-// 防止恶意客户端发送声明超大长度的畸形帧或无限续传帧打爆内存。
-constexpr uint64_t kMaxWsMessageBytes = 1024 * 1024;
-
-ParsedFrame parseWsFrame(const std::string& msg) {
-    ParsedFrame result;
-    const uint8_t* data = (const uint8_t*)msg.data();
-    size_t len = msg.size();
-    if (len < 2) return result;
-
-    uint8_t first_byte = data[0];
-    result.fin = (first_byte & 0x80) != 0;
-    result.opcode = first_byte & 0x0F;
-
-    uint64_t payload_len = data[1] & 0x7F;
-    bool masked = (data[1] & 0x80) != 0;
-    size_t offset = 2;
-
-    if (payload_len == 126) {
-        if (len < 4) return result;
-        payload_len = (static_cast<uint64_t>(data[2]) << 8) | data[3];
-        offset = 4;
-    } else if (payload_len == 127) {
-        if (len < 10) return result;
-        payload_len = 0;
-        for (int i = 0; i < 8; ++i) {
-            payload_len = (payload_len << 8) | data[2 + i];
-        }
-        offset = 10;
-    }
-
-    // 拒绝超大的 payload（防止溢出和内存耗尽）；由调用方直接断连，不放回缓冲
-    if (payload_len > kMaxWsMessageBytes) {
-        LOG_WARN << "WebSocket payload " << payload_len << " exceeds max " << kMaxWsMessageBytes;
-        result.tooLarge = true;
-        return result;
-    }
-
-    uint8_t mask[4] = {0};
-    if (masked) {
-        if (len < offset + 4) return result;
-        memcpy(mask, data + offset, 4);
-        offset += 4;
-    }
-
-    if (static_cast<uint64_t>(len) < static_cast<uint64_t>(offset) + payload_len) {
-        LOG_DEBUG << "WebSocket 帧不完整: 需要 " << (offset + payload_len)
-                  << " 字节, 实际 " << len;
-        return result;
-    }
-
-    result.payload.reserve(static_cast<size_t>(payload_len));
-    for (uint64_t i = 0; i < payload_len; ++i) {
-        result.payload += data[offset + i] ^ mask[i % 4];
-    }
-    result.consumed = static_cast<size_t>(offset) + static_cast<size_t>(payload_len);
-    result.valid = true;
-    return result;
-}
-
-// ========== 处理 WebSocket 帧（含分片重组） ==========
+// ========== 处理 WebSocket 帧（含分片重组，解帧/组帧实现见 ws_codec.cpp） ==========
 // 返回完整的消息内容；如果还在等待更多分片或已触发超限断连，返回空字符串
 // 对于控制帧（ping/pong/close），直接在函数内处理并返回空字符串
 std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame, bool* fatalError) {
@@ -912,30 +492,14 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame
 
     // 控制帧处理
     if (frame.opcode == 0x8) {
-        // Close frame — 回复 close 并关闭
         LOG_INFO << "收到 close 帧，关闭连接: " << conn->peerAddress().toIpPort();
-        std::string closeFrame;
-        closeFrame += (char)0x88;  // FIN=1, opcode=8
-        closeFrame += (char)0x00;  // no payload
-        conn->send(closeFrame);
+        conn->send(buildWsCloseFrame());
         conn->shutdown();
         return "";
     }
 
     if (frame.opcode == 0x9) {
-        // Ping — 回复 pong（浏览器 WebSocket API 自动处理 ping，此路径为自定义客户端准备）
-        std::string pong;
-        pong += (char)0x8A;  // FIN=1, opcode=10 (pong)
-        size_t plen = frame.payload.size();
-        if (plen <= 125) {
-            pong += (char)plen;
-        } else {
-            pong += (char)126;
-            pong += (char)((plen >> 8) & 0xFF);
-            pong += (char)(plen & 0xFF);
-        }
-        pong += frame.payload;
-        conn->send(pong);
+        conn->send(buildWsPongFrame(frame.payload));
         return "";
     }
 
@@ -952,7 +516,6 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame
     if (!ctx) return "";
 
     if (frame.opcode == 0x0) {
-        // 延续帧
         WsFrameState& st = ctx->frameState;
         if (!st.fragmenting) {
             LOG_WARN << "收到意外的延续帧，丢弃";
@@ -967,61 +530,31 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame
         }
         st.buffer += frame.payload;
         if (frame.fin) {
-            // 最后一个分片 — 重组完成
             std::string complete = std::move(st.buffer);
             st = WsFrameState();
             return complete;
         }
-        return "";  // 还有更多分片
+        return "";
     }
 
     if (frame.opcode == 0x1 || frame.opcode == 0x2) {
         if (frame.fin) {
-            // 未分片的普通消息
             return frame.payload;
         }
-        // 分片消息的首帧 — 开始缓冲
         ctx->frameState.opcode = frame.opcode;
         ctx->frameState.buffer = frame.payload;
         ctx->frameState.fragmenting = true;
-        return "";  // 等待后续分片
+        return "";
     }
 
     LOG_WARN << "未知 opcode: " << (int)frame.opcode;
     return "";
 }
 
-std::string wrapWsFrame(const std::string& data) {
-    std::string frame;
-    frame += (char)0x81;          // FIN=1, opcode=text frame
-    size_t len = data.size();
-
-    if (len <= 125) {
-        frame += (char)len;
-    } else if (len <= 65535) {
-        frame += (char)126;
-        frame += (char)((len >> 8) & 0xFF);
-        frame += (char)(len & 0xFF);
-    } else {
-        // 支持超大 payload（>65535 字节）
-        frame += (char)127;
-        for (int i = 7; i >= 0; --i) {
-            frame += (char)((len >> (i * 8)) & 0xFF);
-        }
-    }
-
-    frame += data;
-    return frame;
-}
-
 // ========== 发送 ping 帧 ==========
 void sendPing(const TcpConnectionPtr& conn) {
-    // Muduo 的 send() 内部有状态检查，此处不必重复检查 connected()
     if (!conn) return;
-    std::string ping;
-    ping += (char)0x89;  // FIN=1, opcode=9 (ping)
-    ping += (char)0x00;  // no payload
-    conn->send(ping);
+    conn->send(buildWsPingFrame());
 }
 
 // ========== 辅助函数：从房间中移除连接 ==========
