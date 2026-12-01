@@ -201,7 +201,7 @@ export COOKIE_SECURE=false
 http://127.0.0.1:8890
   ├── /            托管 static/
   ├── /api/*       反代到 Go auth 服务（真数据库、真令牌）
-  └── /ws          假信令：实现 auth / auth_ok / join_room / joined / start_call / error
+  └── /ws          假信令：实现 auth / auth_ok / join_room / joined / peer_joined / peer_left / 定向转发 / 扇出 / error
 ```
 
 **它只实现协议，不实现媒体**；等服务器可用时换成真的 C++ 服务，前端一行都不用改。

@@ -90,7 +90,7 @@ mv "$PREFIX/static.new" "$PREFIX/static"
 # ---------- 2.5 TURN 中继（coturn）----------
 # 为什么需要：两端不在同一网段（比如一端连手机热点）时 P2P 打洞经常失败，
 # 媒体必须靠中继转发。凭据用 coturn 的 TURN REST API（use-auth-secret）：
-# 长期密钥只留在服务器上，信令服务在每次 start_call 时签发
+# 长期密钥只留在服务器上，信令服务在每次入房（joined）时签发
 # "<过期时间戳>:<userId>" + HMAC-SHA1 凭据，浏览器拿到的最多存活 ttlSeconds。
 IP="${TURN_PUBLIC_IP:-$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)}"
 [[ -n "$IP" ]] || IP="127.0.0.1"
@@ -175,7 +175,7 @@ EOF
     systemctl enable coturn >/dev/null 2>&1 || true
     systemctl restart coturn || warn "coturn 启动失败，检查 journalctl -u coturn"
 
-    # 信令服务的 ICE 配置：dynamic 条目在每次 start_call 时被注入临时凭据
+    # 信令服务的 ICE 配置：dynamic 条目在每次入房（joined）时被注入临时凭据
     cat > "$PREFIX/turn_config.json" <<EOF
 {
     "secret": "$TURN_SECRET",

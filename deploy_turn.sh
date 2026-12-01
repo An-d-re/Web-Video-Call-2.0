@@ -233,7 +233,7 @@ cat << EOF_JSON
 }
 EOF_JSON
 echo ""
-echo "   信令服务启动时会读取该文件，并在 start_call 时下发 ICE 配置给前端，"
+echo "   信令服务启动时会读取该文件，并在入房（joined）时下发 ICE 配置给前端，"
 echo "   前端 static/index.html 里不需要再硬编码凭据。"
 echo ""
 echo "2️⃣  测试连接:"
