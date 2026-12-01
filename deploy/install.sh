@@ -371,6 +371,13 @@ else
     warn "按要求跳过备份（--no-backup）"
 fi
 
+# ---------- 6.7 muduo 滚动日志自动清理 ----------
+log "安装信令滚动日志自动清理（每日 03:30，保留 7 天）"
+install -m 0644 "$REPO_DIR/deploy/webrtc-logclean.service" /etc/systemd/system/webrtc-logclean.service
+install -m 0644 "$REPO_DIR/deploy/webrtc-logclean.timer"   /etc/systemd/system/webrtc-logclean.timer
+systemctl daemon-reload
+systemctl enable --now webrtc-logclean.timer >/dev/null 2>&1 || warn "日志清理 timer 启用失败"
+
 # ---------- 7. systemd ----------
 log "安装并启动 systemd 服务"
 install -m 0644 "$REPO_DIR/deploy/webrtc-auth.service"      /etc/systemd/system/webrtc-auth.service

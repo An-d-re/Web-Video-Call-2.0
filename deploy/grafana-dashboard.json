@@ -1,0 +1,93 @@
+{
+  "title": "WebRTC 信令服务监控大屏（C++ / muduo）",
+  "uid": "webrtc-signaling-overview",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-1h", "to": "now" },
+  "timezone": "browser",
+  "editable": true,
+  "tags": ["webrtc", "signaling", "muduo"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": { "text": "Prometheus", "value": "Prometheus" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "在线 WebSocket 连接与鉴权状态",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "webrtc_connections{state=\"ws\"}", "legendFormat": "总 WS 连接" },
+        { "expr": "webrtc_connections{state=\"authed\"}", "legendFormat": "已鉴权" },
+        { "expr": "webrtc_connections{state=\"unauthenticated\"}", "legendFormat": "未鉴权" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "活跃房间与在线成员数",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "webrtc_rooms{state=\"total\"}", "legendFormat": "活跃房间数" },
+        { "expr": "webrtc_rooms{state=\"full\"}", "legendFormat": "满员房间数" },
+        { "expr": "webrtc_room_members", "legendFormat": "房间内总人数" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "服务端内部转发延迟分位（ms）",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ms" } },
+      "targets": [
+        { "expr": "webrtc_latency_seconds{path=\"forward\",stat=\"p50\"} * 1000", "legendFormat": "Forward P50" },
+        { "expr": "webrtc_latency_seconds{path=\"forward\",stat=\"p95\"} * 1000", "legendFormat": "Forward P95" },
+        { "expr": "webrtc_latency_seconds{path=\"forward\",stat=\"p99\"} * 1000", "legendFormat": "Forward P99" },
+        { "expr": "webrtc_latency_seconds{path=\"join_room\",stat=\"p95\"} * 1000", "legendFormat": "Join P95" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "信令消息吞吐速率（msg/s）",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        { "expr": "sum by (type) (rate(webrtc_messages_total[1m]))", "legendFormat": "{{type}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "常驻内存 RSS（MB）与打开文件描述符（fd）",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "webrtc_resident_memory_bytes / 1048576", "legendFormat": "RSS (MB)" },
+        { "expr": "webrtc_open_fds", "legendFormat": "Open FDs" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "异常与防护触发计数（rate_limited / slow_client / auth）",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "targets": [
+        { "expr": "webrtc_errors_total", "legendFormat": "{{code}}" }
+      ]
+    }
+  ]
+}

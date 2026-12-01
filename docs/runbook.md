@@ -132,9 +132,12 @@ curl -s 'http://127.0.0.1:9090/api/v1/query?query=webrtc_connections' | python3 
 # 如果有浏览器能上这台机器，也可以用 ssh 端口转发：
 #   ssh -L 9090:127.0.0.1:9090 andres@192.168.220.128
 # 然后本机访问 http://127.0.0.1:9090/graph
+#
+# Grafana 大屏模板：仓库内置 deploy/grafana-dashboard.json，导入后指向 Prometheus 数据源即可直接看到
+# 连接数、房间数、Forward P50/P95/P99、吞吐速率、RSS/fd 与错误分布。
 ```
 
-### 2.4 备份与恢复
+### 2.4 备份、日志清理与恢复
 
 ```bash
 # 手动备份一次
@@ -144,8 +147,8 @@ sudo journalctl -u webrtc-backup -n 20 --no-pager
 # 看现有备份
 sudo ls -lht /var/backups/webrtc/ | head
 
-# 定时器状态（下一个触发时间）
-systemctl list-timers webrtc-backup.timer
+# 定时器状态（每日 03:15 数据库备份 + 每日 03:30 清理 7 天前 muduo 滚动日志）
+systemctl list-timers webrtc-backup.timer webrtc-logclean.timer
 
 # 恢复演练：恢复到临时库并比对行数，不动生产库
 bash tools/ops/restore-drill.sh 192.168.220.128

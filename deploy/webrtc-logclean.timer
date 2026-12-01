@@ -1,0 +1,11 @@
+[Unit]
+Description=每日 03:30 清理超过 7 天的 muduo 滚动日志
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+RandomizedDelaySec=10m
+Persistent=true
+Unit=webrtc-logclean.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=清理 7 天前的 muduo 信令滚动日志
+
+[Service]
+Type=oneshot
+User=webrtc
+ExecStart=/usr/bin/find /opt/webrtc -maxdepth 1 -type f -name 'webrtc_server.*.log' -mtime +7 -delete
+Nice=15
+TimeoutStartSec=60
