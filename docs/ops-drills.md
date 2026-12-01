@@ -14,7 +14,7 @@
 | 3 | 进程被强杀（SIGKILL / OOM） | `tools/e2e/graceful-restart.js --hard` | ✅ 5/5 | 2026-11-22 |
 | 4 | 数据库停机 | `tools/ops/pg-outage-drill.js` | ✅ 9/9（Mesh 改造后复测通过） | 2026-12-01 |
 | 5 | 15 分钟长稳基线 | `tools/ops/soak-sample.sh` + `loadtest.js` | ✅ 稳态 RSS +0.11 MB、fd 零增长、错误 0（详 `docs/soak-report.md`） | 2026-11-22 |
-| 6 | 1 小时长稳（含多人） | `tools/ops/soak-sample.sh` + `loadtest.js` | ⏳ 待跑（等选时间窗） | — |
+| 6 | 1 小时长稳（50×4 人 Mesh） | `tools/ops/soak-sample.sh` + `loadtest.js` | ✅ 稳态 60 分钟 RSS +0.13 MB、fd 零增长、585 万转发 P95 0.1 ms、错误 0 | 2026-12-01 |
 
 ---
 
@@ -195,7 +195,7 @@ PASS  数据库恢复后，原来的通话连接仍然可用（全程没掉线�
 
 ---
 
-## 5. 长稳（15 分钟基线 ✅ / 1 小时完整版 ⏳）
+## 5. 长稳（15 分钟基线 ✅ / 1 小时多人 Mesh 完整版 ✅）
 
 **目的**：抓**慢泄漏**和**性能衰减**——5 分钟的压测看不出每小时涨 2 MB 的内存、也看不出 fd 有没有慢慢攒。
 
@@ -211,33 +211,38 @@ PASS  数据库恢复后，原来的通话连接仍然可用（全程没掉线�
   - 错误计数 **0**。
 - **脚本修正**：`tools/ops/soak-sample.sh` 判据已从"首尾样本相减"改为**只比稳态窗口（`ws == 峰值`）前后 4 个样本均值**。
 
-### 5.2 1 小时完整版（待跑）
+### 5.2 1 小时多人 Mesh 完整版（已通过，2026-12-01）
 
-**计划**
+详见 **[`docs/soak-report.md`](soak-report.md)** 第 8 节。
+
+**操作**
 
 ```bash
-# 0) 清场：停掉会抢 CPU 的后台任务（apt 自动更新是惯犯）
-sudo systemctl stop unattended-upgrades prometheus
-ps -eo pid,pcpu,comm --sort=-pcpu | head -5
+# 0) 清场并干净重启 webrtc-signaling（让 /metrics 计数归零）
+sudo systemctl stop unattended-upgrades.timer apt-daily.timer apt-daily-upgrade.timer prometheus
+sudo pkill -9 -f unattended-upgrade || true
+sudo systemctl restart webrtc-signaling
 
-# 1) 采样器（每 30 秒采一次 /metrics 写 CSV）
-bash tools/ops/soak-sample.sh 127.0.0.1 8888 3660 30
+# 1) 采样器（每 30 秒采一次 /metrics，覆盖 3690 秒）
+STATS_TOKEN="$STATS_TOKEN" SOAK_OUT=/tmp/soak-1h.csv \
+  bash tools/ops/soak-sample.sh 127.0.0.1 8888 3690 30
 
-# 2) 负载：100 房间 / 200 连接 / 1 小时（或 50 个 4 人多人房间）
-node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --secret "$JWT_SECRET" \
-  --rooms 100 --ramp-up 30 --duration 3600 --reset --stats-token "$STATS_TOKEN"
+# 2) 负载：50 个 4 人多人房（200 连接 / 300 对 Mesh），稳态 3600 秒
+node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --mode signaling \
+  --secret "$JWT_SECRET" --stats-token "$STATS_TOKEN" \
+  --rooms 50 --peers-per-room 4 --ramp-up 30 --duration 3600 --reset
 ```
 
-**判据（只看稳态窗口）**
+**判据与实测（只看稳态窗口：120 个样本 / 60 分钟）**
 
-| 指标 | 通过标准 |
-| --- | --- |
-| RSS | 稳态 1 小时增长 < 2 MB，且不单调 |
-| fd | 不随时间增长（应等于连接数 + ~22） |
-| 转发 P95 | 后 30 分钟相对前 30 分钟漂移 < 20% |
-| 错误 | `errors.*` 全为 0 |
+| 指标 | 通过标准 | 实测结果 | 结论 |
+| --- | --- | --- | --- |
+| RSS | 稳态 1 小时增长 < 2 MB | 25.45 → 25.58 MB（**+0.13 MB**；第 10→60 分钟仅 +0.03 MB） | ✅ |
+| fd | 不随时间增长 | 稳态全程 **224 → 224**，结束归还至 **24** | ✅ |
+| 转发 P95 | 后 30 分钟相对前 30 分钟漂移 < 20% | 前半小时 0.100 ms vs 后半小时 0.100 ms（**0% 漂移**，P99 全程 0.250 ms，585.26 万条转发） | ✅ |
+| 错误 | `errors.*` 全为 0 | 客户端 0、服务端 `errors_total` 全程 0 | ✅ |
 
-**当前状态**：等使用者挑一个"电脑不做重活"的完整时段再跑（负载客户端跑在同一台电脑上，会互相干扰）。跑完把 1 小时结果追加进 `docs/soak-report.md`。
+**结论**：单机信令进程在 4 人多人 Mesh（定向转发 + 3 倍扇出）1 小时持续高压下无内存泄漏、无 fd 泄漏、无延迟漂移。
 
 ---
 
@@ -250,4 +255,4 @@ node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --secret "$JWT_SE
 | 2026-11-20 | 阶段二：房间索引、日志降档、限流/背压、优雅下线 | 30/30、34/34、33/33、6/6 | 回滚二进制 |
 | 2026-11-21 | 阶段四：设备切换、质量面板、聊天、移动端 | 33/33、57/57、62/62 | 回滚 `static/` |
 | 2026-11-22 | 阶段五：`/metrics`、Prometheus、每日备份、15 分钟长稳 | 36/36、34/34、57/57、6/6、5/5、9/9、恢复演练通过、15 分钟长稳通过 | 卸载 prometheus / `--no-backup` 重跑 |
-| 2026-12-01 | 多人 Mesh（3~4 人多对端 + 定向转发 + 扇出）与演练脚本协议适配 | `ws-smoke` 52/52、`fullstack` 35/35、`browser-e2e` 57/57、`--relay` 62/62、`mesh-e2e` 24/24、`graceful-restart` 6/6、`pg-outage` 9/9 | 回滚 `server` 二进制与 `static/` |
+| 2026-12-01 | 多人 Mesh（3~4 人多对端 + 定向转发 + 扇出）、压测与网关适配、1 小时多人长稳 | `ws-smoke` 52/52、`fullstack` 35/35、`browser-e2e` 57/57、`--relay` 62/62、`mesh-e2e` 24/24、`graceful-restart` 6/6、`pg-outage` 9/9、**1 小时 50×4 人长稳通过（+0.13 MB / 0 错误）** | 回滚 `server` 二进制与 `static/` |

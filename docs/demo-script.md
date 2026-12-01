@@ -177,7 +177,7 @@ node tools/e2e/browser-e2e.js 192.168.220.128 --relay
 | 1:1 浏览器层（真 Edge + 假摄像头，含屏幕共享/质量/聊天/切设备/手机布局） | `node tools/e2e/browser-e2e.js 192.168.220.128` | **57/57**（强制 TURN 中继 **62/62**） |
 | 3 人 Mesh 浏览器层（3 个真 Edge 互见两路画面 + 聊天 + 退房收格） | `node tools/e2e/mesh-e2e.js 192.168.220.128` | **24/24** |
 | 故障演练（优雅下线 / SIGKILL / 数据库停机 / 备份恢复） | `graceful-restart.js`、`pg-outage-drill.js`、`restore-drill.sh` | **6/6 · 5/5 · 9/9 · 4 表一致** |
-| 性能与长稳（2000 连接压测 + 15 分钟长稳） | `tools/load/loadtest.js`、`tools/ops/soak-sample.sh` | 转发 P95 **0.1 ms** / P99 **0.25 ms**；15 分钟稳态 RSS **+0.11 MB**、fd 零增长 |
+| 性能与长稳（2000 连接压测 + 1 小时 50×4 人 Mesh 长稳） | `tools/load/loadtest.js`、`tools/ops/soak-sample.sh` | 转发 P95 **0.1 ms** / P99 **0.25 ms**；1 小时 585 万转发稳态 RSS **+0.13 MB**、fd 零增长、0 错误 |
 
 **3. 一句话架构**
 
@@ -189,5 +189,5 @@ node tools/e2e/browser-e2e.js 192.168.220.128 --relay
 
 - **多人上限 4 人（Mesh），未实现 SFU**：超过 4 人时 Mesh 上行 N−1 路在弱网下会吃紧；SFU 架构、Simulcast 选层与房间调度已完成详细设计（`docs/multiparty-sfu-design.md`），未写代码。
 - **单实例部署，无多节点集群**：数据库挂了通话不断、进程被 `kill -9` 2.1 秒自愈均有演练数据；但整机故障仍为单点（分布式方案见 `docs/ha-scaling-design.md`）。
-- **1 小时长稳与慢客户端背压实测待补**：已跑完 15 分钟长稳基线（稳态 RSS +0.11 MB、fd 零增长）；256 KiB 慢客户端背压有代码判定，尚未用"故意不读数据"的客户端实测触发。
+- **慢客户端背压实测待补**：1 小时多人 Mesh 长稳已通过（稳态 RSS +0.13 MB、fd 零增长、585 万转发零错误）；256 KiB 慢客户端背压有代码判定，尚未用"故意不读数据"的客户端实测触发。
 - **监控无 Grafana 大屏与告警推送**：Prometheus 只听 `127.0.0.1:9090`，当前通过 HTTP API 或 SSH 端口转发查看。
