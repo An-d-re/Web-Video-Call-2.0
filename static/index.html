@@ -193,6 +193,38 @@
         }
         .video-card.connected { border-color: rgba(249, 115, 22, 0.3); }
 
+        /* 多人 Mesh：第二个人起的动态卡片。人多了就自动缩小，一屏放得下 */
+        .mesh-tile {
+            flex: 0 1 320px;
+            min-width: 220px;
+            max-width: 380px;
+        }
+        .mesh-tile .video-label {
+            position: absolute;
+            left: 10px;
+            bottom: 8px;
+            padding: 2px 8px;
+            border-radius: 999px;
+            background: rgba(0, 0, 0, 0.55);
+            color: #fff;
+            font-size: 12px;
+            max-width: 70%;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .mesh-tile .idle-hint {
+            position: absolute;
+            inset: 0;
+            display: none;
+            align-items: center;
+            justify-content: center;
+            color: rgba(255, 255, 255, 0.7);
+            font-size: 13px;
+            background: rgba(0, 0, 0, 0.5);
+        }
+        .mesh-tile .idle-hint.active { display: flex; }
+
         .video-wrapper {
             position: relative;
             background: #000;
@@ -979,7 +1011,7 @@
     <div class="room-info" id="roomStatus">未加入房间</div>
 
     <!-- Video Grid -->
-    <div class="video-grid">
+    <div class="video-grid" id="videoGrid">
         <div class="video-card" id="localCard">
             <div class="video-wrapper">
                 <video id="localVideo" autoplay muted playsinline></video>
@@ -1205,7 +1237,13 @@
 <script>
     // ========== State ==========
     let localStream = new MediaStream();   // 本地音视频轨道容器，按需填充
-    let peerConn = null;
+    let peerConn = null;                   // 主对端的连接（= meshPeers 里的第一个），
+                                           // 质量面板/ICE 重启这些"单连接"逻辑都盯着它
+    // 多人（Mesh）：每个对端一条 RTCPeerConnection。
+    // 建连方向固定为「后进房的人给每个先进房的人发 offer」，所以同一对连接里
+    // 只有一个人发起，不存在双方同时 offer 的 glare —— 不需要 perfect negotiation 的让步逻辑。
+    const meshPeers = new Map();           // peerId -> entry
+    let selfPeerId = '';                   // 服务端在 auth_ok / joined 里给的本端标识
     let ws = null;
     let inCall = false;
     let currentRoomId = null;       // 服务端已通过 joined 确认的房间号
@@ -1222,9 +1260,8 @@
     let remoteAudioUnmuted = false; // 用户点过「开启声音」后，重协商不要再静音兜底
     let remoteMicMuted = false;    // 对方当前是否停止发送音频
     let remoteMicStarted = false;  // 对方是否获取过麦克风设备（区分"未开启"与"已关闭"）
-    let isInitiator = false;
-    let isPolite = false;       // perfect negotiation：响应方在协商冲突时让步
-    let audioSender = null;
+    let isInitiator = false;   // 仅保留给 UI 文案（多人 Mesh 下协商方向由"后进者发起"固定）
+    let audioSender = null;    // 主对端的音频 sender（多对端时由 syncPrimaryUI 维护，真实值在 meshPeers 里）
     // 视频轨的 sender。屏幕共享用 replaceTrack 在同一 sender 上换源，
     // 不新增轨道 = 不触发 SDP 重协商，对方画面会平滑切换（见 CONTEXT.md「屏幕共享」）。
     let videoSender = null;
@@ -1232,8 +1269,6 @@
     let screenStream = null;    // 屏幕采集流（含系统音频的可能性先不做）
     let screenSharing = false;  // 本端是否正在共享屏幕
     let remoteScreenSharing = false; // 对方是否正在共享屏幕
-    let makingOffer = false;
-    let ignoreOffer = false;
     let wsDisconnectedIntentionally = false;
     let byeSent = false;
     let wsReconnectAttempts = 0;
@@ -1382,15 +1417,18 @@
 
                 // 关键：用 replaceTrack 换源，而不是 addTrack 新增轨道。
                 // 同 kind 替换不会触发 onnegotiationneeded，对方画面不中断。
-                if (peerConn && videoSender) {
-                    try {
-                        await videoSender.replaceTrack(track);
-                    } catch (e) {
-                        console.error('切换屏幕轨失败', e);
+                // 多人时每人一条连接，所以每个 sender 都要换。
+                for (const entry of meshPeers.values()) {
+                    if (entry.videoSender) {
+                        try {
+                            await entry.videoSender.replaceTrack(track);
+                        } catch (e) {
+                            console.error('切换屏幕轨失败', e);
+                        }
+                    } else {
+                        // 这条连接上从没开过摄像头：这是第一条视频轨，只能 addTrack（会协商一次）
+                        entry.videoSender = entry.pc.addTrack(track, stream);
                     }
-                } else if (peerConn) {
-                    // 从没开过摄像头：这是第一条视频轨，只能 addTrack（会协商一次）
-                    videoSender = peerConn.addTrack(track, stream);
                 }
 
                 // 浏览器自带的「停止共享」浮条被点时，轨道会 ended
@@ -1424,9 +1462,11 @@
             screenStream = null;
         }
         // 换回摄像头轨；没有摄像头就换 null（对方看到"已关闭"）
-        if (peerConn && videoSender) {
-            const back = (videoStarted && cameraTrack) ? cameraTrack : null;
-            videoSender.replaceTrack(back).catch((e) => console.error('恢复摄像头轨失败', e));
+        const back = (videoStarted && cameraTrack) ? cameraTrack : null;
+        for (const entry of meshPeers.values()) {
+            if (entry.videoSender) {
+                entry.videoSender.replaceTrack(back).catch((e) => console.error('恢复摄像头轨失败', e));
+            }
         }
         $('localVideo').srcObject = localStream;
         $('localVideo').play().catch(() => {});
@@ -1443,8 +1483,8 @@
     }
 
     // 上报本端媒体状态（视频 + 麦克风）。
-    // 服务端在同一个 join_room 处理里已经把 start_call 发给双方，顺序有保证，
-    // 所以这里可以立即上报，不需要再靠 300ms 延时兜底。
+    // joined 消息里已经带着在场人员名单与 ICE 配置，顺序有保证，
+    // 所以这里可以立即上报，不需要再靠延时兜底。
     function sendMediaState() {
         if (!ws || ws.readyState !== WebSocket.OPEN || !inCall) return;
         ws.send(JSON.stringify({ type: "video_mute", muted: videoMuted, screen: screenSharing }));
@@ -1677,100 +1717,310 @@
         $('statsTitle').textContent = bad ? '网络不稳定' : '通话质量';
     }
 
-    function initPeerConnection() {
-        if (peerConn) {
-            peerConn.close();
-            peerConn = null;
+    // ========== 多人 Mesh ==========
+    // 一个房间里最多 4 人，任意两人之间一条 RTCPeerConnection（全互联）。
+    // 4 人时每人要上行 3 路视频 —— 这是 Mesh 的固有成本，也是"不超过 4 人"的原因。
+
+    function primaryEntry() {
+        const it = meshPeers.values().next();
+        return it.done ? null : it.value;
+    }
+
+    // 把"主对端"映射到原来的单连接变量上，页面上那些沿用单连接的逻辑
+    // （质量面板、ICE 重启、静音角标、屏幕共享）就都还能正常工作。
+    function syncPrimaryUI() {
+        const p = primaryEntry();
+        peerConn = p ? p.pc : null;
+        audioSender = p ? p.audioSender : null;
+        videoSender = p ? p.videoSender : null;
+
+        remoteHasVideo = !!(p && p.stream && p.stream.getVideoTracks().length > 0);
+        remoteVideoMuted = !!(p && p.videoMuted);
+        remoteMicMuted = !!(p && p.micMuted);
+        remoteMicStarted = !!(p && p.micStarted);
+        remoteScreenSharing = !!(p && p.screen);
+        $('remoteLabel').textContent = p ? p.name : '对方';
+        $('remoteCard').classList.toggle('connected', !!(p && p.connected));
+        updateRemoteUI();
+    }
+
+    // 给"第二个人起"的对端动态建一张视频卡。
+    // 第一个对端复用页面里原有的 #remoteCard —— 一对一时的界面和既有测试都不受影响。
+    function ensureTile(entry) {
+        if (entry.tile) return entry.tile;
+        const card = document.createElement('div');
+        card.className = 'video-card mesh-tile';
+        card.dataset.peerId = entry.peerId;
+        const wrap = document.createElement('div');
+        wrap.className = 'video-wrapper';
+        const video = document.createElement('video');
+        video.autoplay = true;
+        video.playsInline = true;
+        const idle = document.createElement('div');
+        idle.className = 'idle-hint';
+        idle.textContent = '连接中…';
+        const label = document.createElement('div');
+        label.className = 'video-label';
+        label.textContent = entry.name;
+        wrap.appendChild(video);
+        wrap.appendChild(idle);
+        wrap.appendChild(label);
+        card.appendChild(wrap);
+        $('videoGrid').appendChild(card);
+        entry.tile = card;
+        entry.videoEl = video;
+        entry.idleEl = idle;
+        return card;
+    }
+
+    function tileOf(entry) {
+        return entry.useLegacyCard ? $('remoteCard') : ensureTile(entry);
+    }
+
+    // 挂载某个对端的远端流（原 attachRemoteStream 的多对端版本）
+    async function attachRemoteStreamFor(entry) {
+        const card = tileOf(entry);
+        const v = entry.useLegacyCard ? $('remoteVideo') : entry.videoEl;
+        v.srcObject = entry.stream;
+        entry.idleEl = entry.idleEl || null;
+        if (entry.useLegacyCard) {
+            await attachRemoteStream(entry.stream);
+            return;
         }
-        audioSender = null;
-        videoSender = null;
+        // 第二个人起的画面不抢音频焦点：先带声音播，被拦就静音播
+        try {
+            await v.play();
+        } catch (e) {
+            v.muted = true;
+            v.play().catch(() => {});
+        }
+        if (entry.idleEl) entry.idleEl.classList.remove('active');
+        card.classList.add('connected');
+    }
 
-        peerConn = new RTCPeerConnection(ICE_CONFIG);
+    function updateTileUI(entry) {
+        const card = tileOf(entry);
+        if (entry.useLegacyCard) return;   // 主卡片由 updateRemoteUI() 负责
+        card.classList.toggle('connected', entry.connected);
+        if (entry.idleEl) entry.idleEl.classList.toggle('active', !entry.connected);
+        const label = card.querySelector('.video-label');
+        if (label) {
+            const flags = [];
+            if (entry.micMuted) flags.push('已静音');
+            if (entry.videoMuted) flags.push('无画面');
+            if (entry.screen) flags.push('共享中');
+            label.textContent = entry.name + (flags.length ? '（' + flags.join('，') + '）' : '');
+        }
+    }
 
-        // 已有轨道直接加入；通话中新增的轨道由 toggle 函数负责
-        localStream.getTracks().forEach(track => {
-            track.enabled = (track.kind === 'audio') ? !audioMuted : !videoMuted;
-            const sender = peerConn.addTrack(track, localStream);
-            if (track.kind === 'audio') {
-                audioSender = sender;
-            } else if (track.kind === 'video') {
-                videoSender = sender;
-            }
-        });
+    function createPeer(peerId, name) {
+        const useLegacyCard = meshPeers.size === 0;
+        const pc = new RTCPeerConnection(ICE_CONFIG);
+        const entry = {
+            peerId,
+            name: name || '对方',
+            pc,
+            audioSender: null,
+            videoSender: null,
+            stream: null,
+            connected: false,
+            micMuted: false,
+            micStarted: false,
+            videoMuted: false,
+            screen: false,
+            useLegacyCard,
+            connectedOnce: false,
+            pendingCandidates: [],
+        };
+        meshPeers.set(peerId, entry);
+        if (!useLegacyCard) ensureTile(entry);
 
-        // perfect negotiation：任何轨道变化都由这里统一发起协商
-        peerConn.onnegotiationneeded = async () => {
-            if (!inCall || !ws || ws.readyState !== WebSocket.OPEN) return;
-            try {
-                makingOffer = true;
-                const offer = await peerConn.createOffer();
-                await peerConn.setLocalDescription(offer);
-                ws.send(JSON.stringify({ type: "offer", data: peerConn.localDescription }));
-            } catch (e) {
-                console.error("发起协商失败", e);
-            } finally {
-                makingOffer = false;
+        // 轨道不在这里加：入房/应答时才加（见 syncLocalTracks），
+        // 否则 addTrack 触发的 negotiationneeded 会和首次 offer 撞车。
+        pc.onnegotiationneeded = () => {
+            // suppressNegotiation：正在做首次协商（加入方发 offer / 应答方回 answer）时忽略，
+            // 那次协商本身已经带上了当前所有轨道。
+            if (entry.suppressNegotiation) return;
+            // skipNextNegotiation：negotiationneeded 是排队派发的，peer_joined 里
+            // "屏蔽 → 加轨 → 解除" 发生在同一个任务里，事件真正触发时屏蔽已经解除，
+            // 于是老成员会抢着发 offer，和后进者的 offer 撞成 glare。这里跳过那一次。
+            if (entry.skipNextNegotiation) { entry.skipNextNegotiation = false; return; }
+            negotiate(entry);
+        };
+
+        pc.ontrack = (event) => {
+            entry.stream = event.streams[0] || new MediaStream([event.track]);
+            if (event.track.kind === 'video') entry.videoMuted = false;
+            entry.connected = true;
+            entry.connectedOnce = true;
+            attachRemoteStreamFor(entry);
+            updateTileUI(entry);
+            syncPrimaryUI();
+            inCall = true;
+            $('hangupBtn').disabled = false;
+            updateStatus(meshPeers.size > 1 ? ('通话中（' + (meshPeers.size + 1) + ' 人）') : '通话中');
+        };
+
+        pc.onicecandidate = (event) => {
+            if (!event.candidate) return;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({
+                    type: 'ice', to: peerId, from: selfPeerId, candidate: event.candidate,
+                }));
             }
         };
 
-        // 远端流统一交给模块作用域的 attachRemoteStream（见文件上方，含自动播放兜底）
-        peerConn.ontrack = (event) => {
-            if (event.track.kind === 'video') {
-                remoteHasVideo = true;
-            }
-            attachRemoteStream(event.streams[0] || new MediaStream([event.track]));
-            $('remoteCard').classList.add('connected');
-            updateRemoteVideoUI();
-            updateStatus("通话中");
-        };
-
-        peerConn.onicecandidate = (event) => {
-            if (event.candidate && ws && ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify({ type: "ice", data: event.candidate }));
-            }
-        };
-
-        peerConn.oniceconnectionstatechange = () => {
-            const state = peerConn ? peerConn.iceConnectionState : 'closed';
-            $('iceStatus').textContent = `ICE 状态: ${state}`;
+        pc.oniceconnectionstatechange = () => {
+            const state = pc.iceConnectionState;
+            if (entry === primaryEntry()) $('iceStatus').textContent = 'ICE 状态: ' + state;
             if (state === 'connected' || state === 'completed') {
-                updateStatus("通话中");
-                document.title = "通话中 - 影音视界";
-                if (iceRestartTimer) { clearTimeout(iceRestartTimer); iceRestartTimer = null; }
-                startStatsPolling();
-            } else if (state === 'disconnected') {
-                updateStatus("连接不稳定...", true);
-                if (!iceRestartTimer) {
-                    iceRestartTimer = setTimeout(() => {
-                        if (peerConn && peerConn.iceConnectionState === 'disconnected') {
-                            attemptIceRestart();
+                if (entry === primaryEntry()) {
+                    if (iceRestartTimer) { clearTimeout(iceRestartTimer); iceRestartTimer = null; }
+                    startStatsPolling();
+                    document.title = '通话中 - 影音视界';
+                }
+                // 建连完成之后才挂"需要重新协商"的钩子：通话中途新开摄像头/麦克风时，
+                // 新增轨道必须再协商一次。放这么晚是为了不与入房时的首次 offer 撞车（glare）。
+                if (!entry.negotiationHooked) {
+                    entry.negotiationHooked = true;
+                    pc.onnegotiationneeded = async () => {
+                        if (pc.signalingState !== 'stable') return;
+                        try {
+                            const offer = await pc.createOffer();
+                            await pc.setLocalDescription(offer);
+                            if (ws && ws.readyState === WebSocket.OPEN) {
+                                ws.send(JSON.stringify({
+                                    type: 'offer', to: entry.peerId, from: selfPeerId,
+                                    sdp: pc.localDescription,
+                                }));
+                            }
+                        } catch (e) {
+                            console.error('重新协商失败', e);
                         }
-                    }, 5000);
+                    };
                 }
             } else if (state === 'failed') {
-                updateStatus("ICE 连接失败，尝试重启...", true);
-                attemptIceRestart();
+                // 只重启主连接：多对端同时重启会把信令打成一团
+                if (entry === primaryEntry()) attemptIceRestart();
             }
         };
 
-        return peerConn;
+        return entry;
+    }
+
+    function closePeer(peerId) {
+        const entry = meshPeers.get(peerId);
+        if (!entry) return;
+        try { entry.pc.close(); } catch (e) { /* 已经关了 */ }
+        if (entry.tile && entry.tile.parentNode) entry.tile.parentNode.removeChild(entry.tile);
+        meshPeers.delete(peerId);
+        syncPrimaryUI();
+    }
+
+    function closeAllPeers() {
+        Array.from(meshPeers.keys()).forEach((id) => {
+            const entry = meshPeers.get(id);
+            if (entry) {
+                try { entry.pc.close(); } catch (e) { /* ignore */ }
+                if (entry.tile && entry.tile.parentNode) entry.tile.parentNode.removeChild(entry.tile);
+            }
+        });
+        meshPeers.clear();
+        peerConn = null;
+        audioSender = null;
+        videoSender = null;
+        // 主卡片是复用的 #remoteVideo，拆完连接要把它清空，否则会留着上一通的最后一帧
+        const rv = $('remoteVideo');
+        if (rv) { rv.srcObject = null; }
+        $('remoteCard').classList.remove('connected');
+    }
+
+    // 3 人起把采集分辨率降到 480p：Mesh 下每人要上行 N-1 路视频，
+    // 4 人时 720p×3 路会把普通家宽的上行打满。降的是采集，不是发送，
+    // 所以不需要重协商（编码层自动跟着变）。
+    async function maybeAdjustCaptureQuality(peopleCount) {
+        if (screenSharing) return;   // 共享屏幕的画质由用户自己选，不动
+        const track = cameraTrack || localStream.getVideoTracks()[0];
+        if (!track || !track.applyConstraints || track.readyState !== 'live') return;
+        const small = peopleCount >= 3;
+        try {
+            await track.applyConstraints(small
+                ? { width: { max: 640 }, height: { max: 480 }, frameRate: { max: 24 } }
+                : { width: { max: 1280 }, height: { max: 720 } });
+        } catch (e) {
+            // 摄像头不支持就保持原样，不影响通话
+            console.warn('调整采集分辨率失败（忽略）', e);
+        }
+    }
+
+    // 把本地已有的音视频轨加进这条连接（没有设备就什么也不加，之后开设备时再 addTrack）
+    // 把先于远端描述到达的 ICE 候选补进去（否则这些候选会被丢掉）
+    async function flushPendingCandidates(entry) {
+        if (!entry.pendingCandidates.length) return;
+        const queued = entry.pendingCandidates;
+        entry.pendingCandidates = [];
+        for (const c of queued) {
+            try { await entry.pc.addIceCandidate(c); } catch (e) { console.warn('补发 ICE 候选失败', e); }
+        }
+    }
+
+    function syncLocalTracks(entry) {
+        localStream.getTracks().forEach((track) => {
+            if (track.kind === 'audio' && entry.audioSender) return;
+            if (track.kind === 'video' && entry.videoSender) return;
+            track.enabled = (track.kind === 'audio') ? !audioMuted : !videoMuted;
+            const sender = entry.pc.addTrack(track, localStream);
+            if (track.kind === 'audio') entry.audioSender = sender;
+            else entry.videoSender = sender;
+        });
+    }
+
+    // 发起一次协商。negotiating 标志挡住"同一时刻两个触发源各发一次 offer"。
+    async function negotiate(entry) {
+        if (entry.negotiating) return;
+        if (entry.pc.signalingState !== 'stable') return;
+        entry.negotiating = true;
+        try {
+            const offer = await entry.pc.createOffer();
+            await entry.pc.setLocalDescription(offer);
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: 'offer', to: entry.peerId, from: selfPeerId, sdp: entry.pc.localDescription,
+            }));
+        } catch (e) {
+            console.error('发起协商失败', e);
+        } finally {
+            entry.negotiating = false;
+        }
+    }
+
+    // 新人入房后，由他自己给每个在场的人发 offer
+    // iceRestart=true 时强制重置候选（用于断线重连），其余情况就是一次普通协商
+    async function offerToPeer(entry, iceRestart) {
+        if (iceRestart) {
+            if (entry.pc.signalingState !== 'stable') return;
+            try {
+                const offer = await entry.pc.createOffer({ iceRestart: true });
+                await entry.pc.setLocalDescription(offer);
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                ws.send(JSON.stringify({
+                    type: 'offer', to: entry.peerId, from: selfPeerId, sdp: entry.pc.localDescription,
+                }));
+            } catch (e) {
+                console.error('向 ' + entry.name + ' 发起 ICE 重启失败', e);
+            }
+            return;
+        }
+        await negotiate(entry);
     }
 
     async function attemptIceRestart() {
-        if (!peerConn || !inCall || !ws || ws.readyState !== WebSocket.OPEN) return;
-        if (peerConn.signalingState !== 'stable' || makingOffer) return;  // 有协商正在进行，等状态变化后重试
+        const entry = primaryEntry();
+        if (!entry || !inCall || !ws || ws.readyState !== WebSocket.OPEN) return;
+        if (entry.pc.signalingState !== 'stable') return;  // 有协商正在进行，等状态变化后重试
         iceRestartTimer = null;
-        try {
-            makingOffer = true;
-            const offer = await peerConn.createOffer({ iceRestart: true });
-            await peerConn.setLocalDescription(offer);
-            ws.send(JSON.stringify({ type: "offer", data: peerConn.localDescription }));
-            updateStatus("正在重新连接...");
-        } catch(e) {
-            updateStatus("ICE 重启失败，请尝试重新加入房间", true);
-        } finally {
-            makingOffer = false;
-        }
+        updateStatus("正在重新连接...");
+        await offerToPeer(entry, true);
     }
 
     // ========== Signaling ==========
@@ -1831,16 +2081,39 @@
             pendingRoomTitle = '';
             byeSent = false;
             setRoomStatus(currentRoomTitle, currentRoomId);
-            if (data.self && data.self.displayName) {
-                $('localLabel').textContent = data.self.displayName + '（我）';
-                $('userName').textContent = data.self.displayName;
+            if (data.self) {
+                selfPeerId = data.self.peerId || '';
+                if (data.self.displayName) {
+                    $('localLabel').textContent = data.self.displayName + '（我）';
+                    $('userName').textContent = data.self.displayName;
+                }
+            }
+            if (data.iceServers && Array.isArray(data.iceServers)) {
+                ICE_CONFIG.iceServers = data.iceServers;
             }
             $('leaveBtn').disabled = false;
 
-            // 关键：inCall 表示房间里已经凑满 2 人（通话正在进行），
-            // 不能把状态打回"等待对方"。
-            if (data.inCall) {
-                updateStatus("通话中");
+            // 房里已经有人的话：新进来的人负责给每个人发 offer（方向固定，不会 glare）
+            const roster = Array.isArray(data.peers) ? data.peers : [];
+            closeAllPeers();
+            roster.forEach((p) => {
+                const name = p.displayName || p.username || '对方';
+                const entry = createPeer(p.peerId, name);
+                syncLocalTracks(entry);
+                // 没有本地设备就先不协商：等用户开摄像头/麦克风时由 addTrack
+                // 触发的 negotiationneeded 发起（否则会先来一轮没有 m-line 的空协商，
+                // 之后再加轨道就会撞上"m-line 顺序不一致"）。
+                if (localStream.getTracks().length > 0) offerToPeer(entry);
+            });
+
+            // inCall 表示房里已经有人（通话正在进行），不能把状态打回"等待对方"
+            inCall = roster.length > 0;
+            maybeAdjustCaptureQuality(roster.length + 1);
+            $('hangupBtn').disabled = !inCall;
+            syncPrimaryUI();
+            if (inCall) {
+                updateStatus(roster.length + 1 > 2 ? ('通话中（' + (roster.length + 1) + ' 人）') : '通话中');
+                sendMediaState();
             } else {
                 updateStatus("已加入房间，等待对方...");
             }
@@ -1848,103 +2121,147 @@
             return;
         }
 
-        if (data.type === "start_call") {
-            console.log("收到 start_call:", JSON.stringify(data));
-            if (data.iceServers && Array.isArray(data.iceServers)) {
-                ICE_CONFIG.iceServers = data.iceServers;
-                console.log("已更新 ICE 配置:", JSON.stringify(ICE_CONFIG.iceServers));
+        if (data.type === "peer_joined") {
+            // 有人进来了：他会给我们发 offer。这里先把连接建好（不发 offer），
+            // 这样我们之后开摄像头/麦克风时 addTrack 能直接在这条连接上发起协商
+            const p = data.peer || {};
+            const name = p.displayName || p.username || '有人';
+            if (p.peerId && !meshPeers.has(p.peerId)) {
+                const entry = createPeer(p.peerId, name);
+                // 发起方向优先"后进来的人 → 已在房里的人"，所以这里加轨时先屏蔽，
+                // 并额外跳过排队中的那一次 negotiationneeded，避免和后进者发来的
+                // offer 撞成 glare（双方都 offer 时两边都会回滚，最后谁也没连上）。
+                entry.suppressNegotiation = true;
+                entry.skipNextNegotiation = true;
+                syncLocalTracks(entry);
+                entry.suppressNegotiation = false;
+                // 这里刻意不主动发 offer：协商由"后进来的人"发起，避免两端同时发
+                // 造成 glare。如果我们手里也没有轨道，等任何一方开设备时 addTrack
+                // 触发的 negotiationneeded 自然会发起；双方都没设备时本来也不需要连接。
             }
-            // 显示对方真实姓名
-            if (data.peer) {
-                const name = data.peer.displayName || data.peer.username;
-                if (name) $('remoteLabel').textContent = name;
+            updateStatus(name + ' 加入了房间');
+            return;
+        }
+
+        if (data.type === "peer_left") {
+            const p = data.peer || {};
+            const entry = meshPeers.get(p.peerId);
+            const name = (entry && entry.name) || p.displayName || p.username || '对方';
+            closePeer(p.peerId);
+            if (meshPeers.size === 0) {
+                endCall();
+                $('leaveBtn').disabled = false;
+                updateStatus(data.reason === 'bye'
+                    ? '对方已挂断，可以继续等待，或点「退出房间」离开'
+                    : name + ' 离开了房间');
+            } else {
+                maybeAdjustCaptureQuality(meshPeers.size + 1);
+                updateStatus(name + ' 离开了房间（当前 ' + (meshPeers.size + 1) + ' 人）');
             }
-            isInitiator = data.initiator === true;
-            isPolite = !isInitiator;   // 响应方在协商冲突时让步
-            byeSent = false;           // 新一次通话开始，清掉上一轮的挂断标记
-            inCall = true;
-            remoteHasVideo = false;
-            remoteVideoMuted = false;
-            remoteMicMuted = false;
-            remoteMicStarted = false;
-            if (!peerConn) initPeerConnection();   // 已有轨道会自动触发一次协商
-            $('hangupBtn').disabled = false;
-            updateRemoteUI();
-            updateStatus("通话中");
-            sendMediaState();          // 立刻上报本端媒体状态（服务端保证晚于 start_call 到达对端）
             return;
         }
 
         if (data.type === "offer") {
-            if (!peerConn) initPeerConnection();
-            const offerCollision = makingOffer || peerConn.signalingState !== "stable";
-            ignoreOffer = !isPolite && offerCollision;
-            if (ignoreOffer) {
-                console.log("协商冲突：作为发起方忽略对方的 offer");
-                return;
+            // 对方是新进来的人，主动向我们发起。按 from 找到/建好这条连接。
+            const from = data.from || '';
+            if (!from) return;
+            let entry = meshPeers.get(from);
+            if (!entry) {
+                entry = createPeer(from, data.name || '对方');
+                maybeAdjustCaptureQuality(meshPeers.size + 1);
             }
             try {
-                if (offerCollision) {
-                    // 让步方：放弃自己的 offer，接受对方的
-                    await Promise.all([
-                        peerConn.setLocalDescription({ type: "rollback" }),
-                        peerConn.setRemoteDescription(data.data)
-                    ]);
-                } else {
-                    await peerConn.setRemoteDescription(data.data);
+                // 应答期间屏蔽 negotiationneeded：这次 answer 会带上当前所有轨道，
+                // 不需要（也不能）再发一次 offer
+                entry.suppressNegotiation = true;
+                if (entry.pc.signalingState === 'have-local-offer') {
+                    // 撞上 glare（双方同时发 offer）。按 perfect negotiation 的做法：
+                    // peerId 大的一方当"不让步方"，直接忽略对方这个 offer；小的一方回滚自己的，
+                    // 改应答对方的。两边都回滚会来回打转，所以必须只有一边让步。
+                    if (selfPeerId > from) {
+                        console.warn('忽略与本地 offer 冲突的对端 offer（本端不让步）');
+                        return;
+                    }
+                    await entry.pc.setLocalDescription({ type: 'rollback' });
                 }
-                const answer = await peerConn.createAnswer();
-                await peerConn.setLocalDescription(answer);
-                ws.send(JSON.stringify({ type: "answer", data: answer }));
+                // 顺序很重要：先吃下对端 offer（此时 m-line 顺序已定），再 addTrack，
+                // 这样本地轨道会复用对端创建的 transceiver，answer 的 m-line 顺序才对得上
+                await entry.pc.setRemoteDescription(data.sdp);
+                syncLocalTracks(entry);
+                await flushPendingCandidates(entry);
+                const answer = await entry.pc.createAnswer();
+                await entry.pc.setLocalDescription(answer);
+                ws.send(JSON.stringify({
+                    type: 'answer', to: from, from: selfPeerId, sdp: entry.pc.localDescription,
+                }));
                 inCall = true;
                 $('hangupBtn').disabled = false;
-                updateStatus("通话中");
+                updateStatus(meshPeers.size > 1 ? ('通话中（' + (meshPeers.size + 1) + ' 人）') : '通话中');
                 sendMediaState();
-            } catch(e) {
+            } catch (e) {
                 console.error("处理 offer 失败", e);
+            } finally {
+                entry.suppressNegotiation = false;
             }
         } else if (data.type === "answer") {
-            if (!peerConn || peerConn.signalingState !== "have-local-offer") {
-                console.warn("忽略状态不匹配的 answer，当前状态:", peerConn ? peerConn.signalingState : "无连接");
+            const entry = meshPeers.get(data.from || '');
+            if (!entry || entry.pc.signalingState !== 'have-local-offer') {
+                console.warn('忽略状态不匹配的 answer');
                 return;
             }
             try {
-                await peerConn.setRemoteDescription(data.data);
-            } catch(e) {
+                await entry.pc.setRemoteDescription(data.sdp);
+                await flushPendingCandidates(entry);
+                inCall = true;
+                $('hangupBtn').disabled = false;
+                updateStatus(meshPeers.size > 1 ? ('通话中（' + (meshPeers.size + 1) + ' 人）') : '通话中');
+                sendMediaState();
+            } catch (e) {
                 console.error("处理 answer 失败", e);
-                return;
             }
-            inCall = true;
-            $('hangupBtn').disabled = false;
-            updateStatus("通话中");
-            sendMediaState();
         } else if (data.type === "ice") {
-            if (peerConn) {
-                try {
-                    await peerConn.addIceCandidate(data.data);
-                } catch(e) { console.warn("ICE candidate error", e); }
-            }
+            const entry = meshPeers.get(data.from || '');
+            if (!entry) return;
+            // 先到的候选必须排队：addIceCandidate 在还没有远端描述时会抛
+            // InvalidStateError，候选就这么丢了，ICE 会一直停在 checking。
+            if (!entry.pc.remoteDescription) { entry.pendingCandidates.push(data.candidate); return; }
+            try {
+                await entry.pc.addIceCandidate(data.candidate);
+            } catch (e) { console.warn("ICE candidate error", e); }
         } else if (data.type === "chat") {
-            // 服务端只转发，不存历史；发信人显示对方的名字
-            const who = ($('remoteLabel').textContent || '对方').trim();
-            appendChatMessage(String(data.text || ''), false, who || '对方', Date.now());
+            // 服务端只转发，不存历史；说话人从 peer 名单里查，查不到就用"对方"
+            const sender = meshPeers.get(data.from || '');
+            const who = sender ? sender.name : '对方';
+            appendChatMessage(String(data.text || ''), false, who, Date.now());
         } else if (data.type === "video_mute") {
-            remoteVideoMuted = data.muted === true;
-            // screen 字段由前端自己加，服务端只做原样转发（server.cpp 不解析 video_mute 内容）
-            remoteScreenSharing = data.screen === true;
-            updateRemoteUI();
+            const entry = meshPeers.get(data.from || '');
+            if (entry) {
+                entry.videoMuted = data.muted === true;
+                entry.screen = data.screen === true;
+                updateTileUI(entry);
+                syncPrimaryUI();
+            }
         } else if (data.type === "mic_mute") {
-            remoteMicMuted = data.muted === true;
-            remoteMicStarted = data.started === true;
-            updateRemoteUI();
+            const entry = meshPeers.get(data.from || '');
+            if (entry) {
+                entry.micMuted = data.muted === true;
+                entry.micStarted = data.started === true;
+                updateTileUI(entry);
+                syncPrimaryUI();
+            }
         } else if (data.type === "bye") {
-            // 对方挂断/退出：只结束本次通话，自己仍然留在房间里等待
-            byeSent = true;
+            // 兼容老服务端：新协议走 peer_left
             endCall();
             $('leaveBtn').disabled = false;
             updateStatus("对方已挂断，可以继续等待，或点「退出房间」离开");
         } else if (data.type === "bye_ack" || data.type === "left_room") {
-            console.log("服务端已确认离开房间");
+            // 自己离开房间成功。hangup()/leaveRoom() 一般已经清过界面，这里只兜底
+            if (currentRoomId) {
+                closeAllPeers();
+                endCall();
+                resetRoomUI();
+                updateStatus("已退出房间");
+            }
         } else if (data.type === "error") {
             // ---- 鉴权类错误：先尝试刷新令牌，失败则回登录页 ----
             if (data.code === "invalid_token" || data.code === "auth_timeout" ||
@@ -2003,22 +2320,17 @@
 
     // ========== 结束通话 / 退出房间 ==========
 
-    // 只结束媒体与通话状态，不动房间归属（收到对方 bye 时用）
+    // 只结束媒体与通话状态，不动房间归属（收到对方 bye / peer_left 时用）
     function endCall() {
         inCall = false;
         isInitiator = false;
         if (iceRestartTimer) { clearTimeout(iceRestartTimer); iceRestartTimer = null; }
         stopStatsPolling();
 
-        if (peerConn) {
-            peerConn.close();
-            peerConn = null;
-        }
-        audioSender = null;
-        videoSender = null;
-
-        // 共享中挂断/被挂断：释放屏幕轨，预览回到摄像头
+        // 共享中挂断/被挂断：先释放屏幕轨（此时 sender 还在），再拆所有连接
         stopScreenShare(true);
+
+        closeAllPeers();          // 关掉每一条 pc，并移除第二人起的视频卡
         remoteScreenSharing = false;
 
         $('remoteVideo').srcObject = null;
@@ -2268,14 +2580,18 @@
         if (screenSharing) {
             // 共享中：只换掉待用的摄像头轨，停止共享时换回去
             $('deviceMsg').textContent = '已记住，停止共享屏幕后生效';
-        } else if (videoSender) {
-            try {
-                await videoSender.replaceTrack(track);
-            } catch (e) {
-                console.error('换摄像头轨失败', e);
-                $('deviceMsg').textContent = '切换失败：' + e.message;
-                track.stop();
-                return;
+        } else {
+            // 多人时每个对端一条连接，所有 sender 都要换源
+            const senders = Array.from(meshPeers.values()).map((e) => e.videoSender).filter(Boolean);
+            for (const s of senders) {
+                try {
+                    await s.replaceTrack(track);
+                } catch (e) {
+                    console.error('换摄像头轨失败', e);
+                    $('deviceMsg').textContent = '切换失败：' + e.message;
+                    track.stop();
+                    return;
+                }
             }
         }
         oldTracks.forEach(t => { localStream.removeTrack(t); t.stop(); });
@@ -2306,9 +2622,10 @@
         const track = stream.getAudioTracks()[0];
         track.enabled = !audioMuted;   // 保持当前的静音状态，不要因为换设备就把麦打开了
         const oldTracks = localStream.getAudioTracks();
-        if (audioSender) {
+        const micSenders = Array.from(meshPeers.values()).map((e) => e.audioSender).filter(Boolean);
+        for (const s of micSenders) {
             try {
-                await audioSender.replaceTrack(track);
+                await s.replaceTrack(track);
             } catch (e) {
                 console.error('换麦克风轨失败', e);
                 $('deviceMsg').textContent = '切换失败：' + e.message;
@@ -2338,20 +2655,27 @@
             localStream.addTrack(track);
             micStarted = true;
             audioMuted = false;
-            if (peerConn && inCall) {
-                audioSender = peerConn.addTrack(track, localStream);
+            if (inCall) {
+                // 多人：每个对端都要加这条轨
+                for (const entry of meshPeers.values()) {
+                    if (!entry.audioSender) entry.audioSender = entry.pc.addTrack(track, localStream);
+                }
+                syncPrimaryUI();
             }
             if (!inCall) updateStatus("麦克风已开启，可创建或加入房间");
         } else {
             audioMuted = !audioMuted;
             localStream.getAudioTracks().forEach(track => track.enabled = !audioMuted);
-            if (inCall && audioSender) {
-                const params = audioSender.getParameters();
-                if (!params.encodings) params.encodings = [{}];
-                params.encodings.forEach(encoding => {
-                    encoding.active = !audioMuted;
+            if (inCall) {
+                const senders = Array.from(meshPeers.values()).map((e) => e.audioSender).filter(Boolean);
+                senders.forEach((sender) => {
+                    const params = sender.getParameters();
+                    if (!params.encodings) params.encodings = [{}];
+                    params.encodings.forEach(encoding => {
+                        encoding.active = !audioMuted;
+                    });
+                    sender.setParameters(params).catch(e => console.error("设置发送器参数失败:", e));
                 });
-                audioSender.setParameters(params).catch(e => console.error("设置发送器参数失败:", e));
             }
         }
         updateMicUI();
@@ -2377,13 +2701,17 @@
             localStream.addTrack(track);
             videoStarted = true;
             videoMuted = false;
-            if (peerConn && inCall) {
-                if (videoSender) {
-                    // 已有视频 sender（可能是占位的 null 轨）：换源即可，无需重新协商
-                    videoSender.replaceTrack(track).catch(e => console.error("替换视频轨失败:", e));
-                } else {
-                    videoSender = peerConn.addTrack(track, localStream);
+            if (inCall) {
+                // 多人：每个对端一条连接，逐条加轨或换源
+                for (const entry of meshPeers.values()) {
+                    if (entry.videoSender) {
+                        // 已有视频 sender（可能是占位的 null 轨）：换源即可，无需重新协商
+                        entry.videoSender.replaceTrack(track).catch(e => console.error("替换视频轨失败:", e));
+                    } else {
+                        entry.videoSender = entry.pc.addTrack(track, localStream);
+                    }
                 }
+                syncPrimaryUI();
             }
             if (!inCall) updateStatus("摄像头已开启，可创建或加入房间");
         } else {

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <unistd.h>
@@ -67,6 +68,11 @@ struct ConnAuth {
     // 每连接令牌桶状态（限流用，见 AllowMessage）
     double rateTokens = 0;
     int64_t rateRefillMs = 0;
+
+    // 这条连接在房间里的身份。多人房间必须能"指名道姓"地转发
+    // （offer/answer/ice 只能给某一个人），所以握手时分配一个短 ID。
+    // 只在本次连接期间有效，重连会拿到新 ID——客户端本来就重新协商。
+    std::string peerId;
 };
 
 // 身份表按连接地址分片：每条消息都要读一次身份（GetAuth）和一次令牌桶
@@ -119,6 +125,55 @@ Json::Value GuestJson() {
     v["displayName"] = "游客";
     return v;
 }
+
+// ========== 多人房间：人数上限与对端身份 ==========
+// 4 人是 Mesh 的实用上限：每人要往其他 3 人各发一路上行，
+// 720p 时上行约 4.5 Mbps，再多就要靠 SFU 了（这台 2 核机器带不动）。
+// 允许用 MAX_ROOM_PEERS 调整，但硬顶 8——再高客户端就先扛不住了。
+size_t g_max_room_peers = 4;
+
+// 对端身份的稳定 ID：本次连接内不变，重连会换新的（客户端本来就要重新协商）。
+// 前 4 位来自进程启动时间，后 4 位是自增序号，日志里能一眼看出谁是谁。
+std::string MakePeerId() {
+    static const uint32_t seed =
+        static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count()) &
+        0xffffu;
+    static std::atomic<uint32_t> seq{0};
+    char buf[16];
+    snprintf(buf, sizeof(buf), "p%04x%04x", seed, (++seq) & 0xffffu);
+    return std::string(buf);
+}
+
+// 只取 peerId（定向转发时要在房间成员里比对，单独取比整张名片便宜）
+std::string PeerIdOf(const TcpConnectionPtr& conn) {
+    AuthShard& shard = ShardOf(conn);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    auto it = shard.map.find(conn);
+    if (it == shard.map.end()) return std::string();
+    return it->second.peerId;
+}
+
+// 对端的公开名片（进名单、广播 peer_joined/peer_left 都用它）
+Json::Value PeerJson(const TcpConnectionPtr& conn) {
+    Json::Value v;
+    ConnAuth a;
+    if (GetAuth(conn, &a)) {
+        v["peerId"] = a.peerId;
+        v["userId"] = static_cast<Json::Int64>(a.userId);
+        v["username"] = a.username;
+        v["displayName"] = a.displayName;
+    } else {
+        // 理论上不会出现（房间里的人一定已认证），兜底成游客
+        v["peerId"] = std::string("?");
+        v["userId"] = static_cast<Json::Int64>(0);
+        v["username"] = std::string("guest");
+        v["displayName"] = std::string("游客");
+    }
+    return v;
+}
+
 
 // ========== 每连接限流（令牌桶）==========
 // 目的：一条连接狂刷消息既能把服务端 CPU 打满，也能靠高频转发占满对端带宽。
@@ -338,8 +393,8 @@ const int64_t g_startedAtSec = static_cast<int64_t>(::time(nullptr));
 
 enum MsgKind {
     kMsgAuth = 0, kMsgJoinRoom, kMsgOffer, kMsgAnswer, kMsgIce,
-    kMsgBye, kMsgVideoMute, kMsgMicMute, kMsgListRooms, kMsgChat, kMsgOther,
-    kMsgKindCount
+    kMsgBye, kMsgLeaveRoom, kMsgVideoMute, kMsgMicMute, kMsgListRooms,
+    kMsgChat, kMsgOther, kMsgKindCount
 };
 
 // 静态存储期对象在 main() 之前被零初始化，因此不需要显式构造。
@@ -355,7 +410,8 @@ std::atomic<uint64_t> g_err_count[kErrKindCount];
 // 否则两处各写一套字符串，加一个消息类型时很容易只改一处。
 const char* const kMsgNames[kMsgKindCount] = {
     "auth", "join_room", "offer", "answer", "ice",
-    "bye", "video_mute", "mic_mute", "list_rooms", "chat", "other"};
+    "bye", "leave_room", "video_mute", "mic_mute", "list_rooms",
+    "chat", "other"};
 const char* const kErrNames[kErrKindCount] = {
     "auth_fail", "auth_timeout", "room_full", "invalid_room_token", "bad_json",
     "rate_limited", "slow_client"};
@@ -435,6 +491,7 @@ MsgKind MsgKindOf(const std::string& type) {
     if (type == "answer") return kMsgAnswer;
     if (type == "ice") return kMsgIce;
     if (type == "bye") return kMsgBye;
+    if (type == "leave_room") return kMsgLeaveRoom;
     if (type == "video_mute") return kMsgVideoMute;
     if (type == "mic_mute") return kMsgMicMute;
     if (type == "list_rooms") return kMsgListRooms;
@@ -954,25 +1011,62 @@ void sendPing(const TcpConnectionPtr& conn) {
 }
 
 // ========== 辅助函数：从房间中移除连接 ==========
-TcpConnectionPtr removeFromRoom(const TcpConnectionPtr& conn) {
-    std::lock_guard<std::mutex> lock(g_rooms_mutex);
+// 返回"还留在房间里的人"（可能为空）。调用方在锁外给这些人广播 peer_left——
+// 多人房间里必须逐个通知，而不是像以前那样只告诉"另一个人"。
+std::vector<TcpConnectionPtr> removeFromRoom(const TcpConnectionPtr& conn) {
+    std::vector<TcpConnectionPtr> rest;
     std::string roomId;
-    std::vector<TcpConnectionPtr>* clients = RoomMembersLocked(conn, &roomId);
-    if (!clients) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_rooms_mutex);
+        std::vector<TcpConnectionPtr>* clients = RoomMembersLocked(conn, &roomId);
+        if (!clients) return rest;
 
-    clients->erase(std::find(clients->begin(), clients->end(), conn));
-    SetConnRoomLocked(conn, "");  // 清掉索引缓存
+        clients->erase(std::find(clients->begin(), clients->end(), conn));
+        SetConnRoomLocked(conn, "");  // 清掉索引缓存
 
-    TcpConnectionPtr other = clients->empty() ? nullptr : (*clients)[0];
-    if (clients->empty()) {
-        // 房间"是否存在"由数据库负责，内存里这个空壳可以立刻回收
-        g_rooms.erase(roomId);
-        LOG_INFO << "房间 " << roomId << " 已空，回收运行时状态";
-    } else {
-        LOG_INFO << "客户端离开房间 " << roomId
-                 << "，房间仍有 " << clients->size() << " 人（等待新客户端）";
+        if (clients->empty()) {
+            // 房间"是否存在"由数据库负责，内存里这个空壳可以立刻回收
+            g_rooms.erase(roomId);
+            LOG_INFO << "房间 " << roomId << " 已空，回收运行时状态";
+        } else {
+            rest = *clients;
+            LOG_INFO << "客户端离开房间 " << roomId << "，房间仍有 "
+                     << rest.size() << " 人";
+        }
     }
-    return other;
+    return rest;
+}
+
+// 把一条消息发给一组连接（调用方保证已在锁外）。
+// 慢客户端直接断开：继续往里塞只会让服务端内存跟着涨。
+void BroadcastTo(const std::vector<TcpConnectionPtr>& targets,
+                 const Json::Value& msg) {
+    if (targets.empty()) return;
+    const std::string frame = wrapWsFrame(msg.toStyledString());
+    if (frame.empty()) return;
+    for (const auto& t : targets) {
+        if (!t || !t->connected()) continue;
+        if (t->outputBuffer()->readableBytes() > kSlowClientBytes) {
+            LOG_WARN << "广播时发现慢客户端，断开：" << t->peerAddress().toIpPort();
+            g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
+            t->shutdown();
+            continue;
+        }
+        t->send(frame);
+    }
+}
+
+// 有人离开（挂断 / 关页面 / 换房间）时通知房里剩下的人
+void NotifyPeerLeft(const std::vector<TcpConnectionPtr>& rest,
+                    const Json::Value& who, const std::string& reason) {
+    if (rest.empty()) return;
+    Json::Value msg;
+    msg["type"] = "peer_left";
+    msg["peer"] = who;
+    msg["reason"] = reason;
+    BroadcastTo(rest, msg);
+    LOG_INFO << "已通知 " << rest.size() << " 人：对端 " << who["peerId"].asString()
+             << " 离开（" << reason << "）";
 }
 
 // ========== 连接回调 ==========
@@ -999,10 +1093,11 @@ void onConnection(const TcpConnectionPtr& conn) {
             std::lock_guard<std::mutex> lock(g_heartbeat_mutex);
             g_pong_pending.erase(conn);
         }
-        // 先从房间移除，并通知对方。
+        // 先从房间移除，并通知房里剩下的人。
         // 必须放在清理身份表之前：房间索引（ConnAuth.roomId）就存在身份表里，
-        // 先擦掉它就只能退化回"遍历所有房间"。
-        TcpConnectionPtr peer = removeFromRoom(conn);
+        // 先擦掉它就只能退化回"遍历所有房间"；PeerJson 也要读身份。
+        const Json::Value me = PeerJson(conn);
+        std::vector<TcpConnectionPtr> rest = removeFromRoom(conn);
         // 清理鉴权状态
         {
             AuthShard& shard = ShardOf(conn);
@@ -1019,44 +1114,35 @@ void onConnection(const TcpConnectionPtr& conn) {
             std::lock_guard<std::mutex> lock(g_raw_buffer_mutex);
             g_raw_buffer.erase(conn);
         }
-        if (peer && peer->connected()) {
-            bool peerHasBye = false;
-            {
-                std::lock_guard<std::mutex> lock(g_bye_mutex);
-                peerHasBye = (g_bye_processed.find(peer) != g_bye_processed.end());
-            }
-
-            if (!peerHasBye) {
-                Json::Value byeMsg;
-                byeMsg["type"] = "bye";
-                std::string msg = byeMsg.toStyledString();
-                peer->send(wrapWsFrame(msg));
-                LOG_INFO << "通知对方挂断";
-            }
-        }
+        // 断线不一定发过 bye，所以这里无条件通知（多人房间里是"通知所有人"）
+        NotifyPeerLeft(rest, me, "disconnect");
     }
 }
 
 // ========== 辅助函数：把连接从"除 keepRoomId 之外"的房间里摘掉 ==========
 // 一条连接同一时刻只能属于一个房间。keepRoomId 必须排除在外，
 // 否则同房间的重复 join_room 会把正在进行的通话打断。
-// 返回被离开房间里的另一位对等端（若有），调用方负责通知它。
-TcpConnectionPtr removeFromOtherRooms(const TcpConnectionPtr& conn,
-                                      const std::string& keepRoomId) {
-    std::lock_guard<std::mutex> lock(g_rooms_mutex);
-    std::string roomId;
-    std::vector<TcpConnectionPtr>* clients = RoomMembersLocked(conn, &roomId);
-    if (!clients || roomId == keepRoomId) return nullptr;
+// 返回原房间里剩下的人（若有），调用方负责通知他们。
+std::vector<TcpConnectionPtr> removeFromOtherRooms(const TcpConnectionPtr& conn,
+                                                   const std::string& keepRoomId) {
+    std::vector<TcpConnectionPtr> rest;
+    {
+        std::lock_guard<std::mutex> lock(g_rooms_mutex);
+        std::string roomId;
+        std::vector<TcpConnectionPtr>* clients = RoomMembersLocked(conn, &roomId);
+        if (!clients || roomId == keepRoomId) return rest;
 
-    clients->erase(std::find(clients->begin(), clients->end(), conn));
-    SetConnRoomLocked(conn, "");
+        clients->erase(std::find(clients->begin(), clients->end(), conn));
+        SetConnRoomLocked(conn, "");
 
-    TcpConnectionPtr other = clients->empty() ? nullptr : (*clients)[0];
-    LOG_INFO << "连接离开房间 " << roomId << "（切换到房间 " << keepRoomId << "）";
-    if (clients->empty()) {
-        g_rooms.erase(roomId);
+        LOG_INFO << "连接离开房间 " << roomId << "（切换到房间 " << keepRoomId << "）";
+        if (clients->empty()) {
+            g_rooms.erase(roomId);
+        } else {
+            rest = *clients;
+        }
     }
-    return other;
+    return rest;
 }
 
 // ========== 下行消息辅助 ==========
@@ -1068,19 +1154,39 @@ void sendJson(const TcpConnectionPtr& conn, const Json::Value& msg) {
 
 // 入房应答。客户端只有收到 joined 才会把房间标记为"已确认"，
 // 避免乐观更新导致的"界面上已进房、服务端其实没进"。
-// inCall=true 表示房间里已经凑满 2 人（通话正在进行），
-// 客户端据此保持"通话中"，而不是把状态打回"等待对方"。
+//
+// 多人房间的关键变化：joined 里直接带"已经在场的人"的名单（peers 数组）。
+// 新进来的人据此为每个人建一条 RTCPeerConnection 并主动发 offer，
+// 老成员什么都不用做——这样建连方向始终是"新人 -> 老人"，天然没有 glare。
+// ICE 配置也从 start_call 挪到这里：每人一次、按自己的身份签发。
+//
 // 注意：调用点在 g_rooms_mutex 之下，这里会再取身份分片锁（符合约定的加锁顺序）。
 void sendJoined(const TcpConnectionPtr& conn, const std::string& roomId,
-                size_t peerCount, bool inCall) {
+                const std::vector<TcpConnectionPtr>& members, size_t maxPeers) {
     Json::Value ack;
     ack["type"] = "joined";
     ack["roomId"] = roomId;
-    ack["peers"] = static_cast<Json::UInt>(peerCount);
-    ack["inCall"] = inCall;
+    ack["self"] = PeerJson(conn);
+    ack["maxPeers"] = static_cast<Json::UInt>(maxPeers);
+
+    Json::Value roster(Json::arrayValue);
+    size_t others = 0;
+    for (const auto& m : members) {
+        if (m == conn) continue;
+        roster.append(PeerJson(m));
+        ++others;
+    }
+    ack["peers"] = roster;          // 名单（数组），不再是人数
+    // peerCount 是"房里总人数"（含自己），和 maxPeers 同一口径；
+    // 名单长度 = peerCount - 1。前端用 peers.length 遍历即可。
+    ack["peerCount"] = static_cast<Json::UInt>(members.size());
+    ack["inCall"] = (others > 0);   // 房间里已经有人 = 通话已在进行
 
     ConnAuth me;
-    ack["self"] = GetAuth(conn, &me) ? AuthToJson(me) : GuestJson();
+    if (GetAuth(conn, &me)) {
+        const Json::Value ice = buildIceServers(me);
+        if (!ice.isNull()) ack["iceServers"] = ice;
+    }
 
     sendJson(conn, ack);
 }
@@ -1128,12 +1234,14 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                 g_ws_clients.insert(conn);
                 LOG_INFO << "WebSocket 握手成功！当前在线：" << g_ws_clients.size();
             }
-            // 开启鉴权倒计时：5 秒内必须发出 auth，否则被定时器回收
-            if (g_auth_required) {
+            // 分配对端 ID；需要鉴权时同时开启 5 秒倒计时（超时被定时器回收）。
+            // peerId 与鉴权无关：即使 AUTH_REQUIRED=false，多人房间也要靠它指名转发。
+            {
                 AuthShard& shard = ShardOf(conn);
                 std::lock_guard<std::mutex> lock(shard.mutex);
                 ConnAuth& st = shard.map[conn];
-                st.deadlineMs = NowMs() + kAuthTimeoutMs;
+                st.peerId = MakePeerId();
+                if (g_auth_required) st.deadlineMs = NowMs() + kAuthTimeoutMs;
             }
         } else {
             conn->shutdown();
@@ -1300,18 +1408,21 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                 AuthShard& shard = ShardOf(conn);
                 std::lock_guard<std::mutex> lock(shard.mutex);
                 ConnAuth& st = shard.map[conn];
+                if (st.peerId.empty()) st.peerId = MakePeerId();  // 兜底：握手时没写上
                 st.authenticated = true;
                 st.userId = claims.sub;
                 st.username = claims.username;
                 st.displayName = claims.displayName;
                 st.deadlineMs = 0;  // 已认证，取消倒计时
             }
+            const std::string myPeerId = PeerIdOf(conn);
 
             Json::Value ok;
             ok["type"] = "auth_ok";
             ok["userId"] = static_cast<Json::Int64>(claims.sub);
             ok["username"] = claims.username;
             ok["displayName"] = claims.displayName;
+            ok["peerId"] = myPeerId;  // 客户端要用它填 offer/answer/ice 的 from
             sendJson(conn, ok);
 
             LOG_INFO << "鉴权成功: " << claims.username
@@ -1382,21 +1493,10 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                 g_bye_processed.erase(conn);
             }
 
-            // 2) 一条连接只能属于一个房间：先从其它房间摘掉，并通知旧对端
-            TcpConnectionPtr oldPeer = removeFromOtherRooms(conn, roomId);
-            if (oldPeer && oldPeer->connected()) {
-                bool peerHasBye = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_bye_mutex);
-                    peerHasBye = (g_bye_processed.find(oldPeer) != g_bye_processed.end());
-                }
-                if (!peerHasBye) {
-                    Json::Value byeMsg;
-                    byeMsg["type"] = "bye";
-                    LOG_INFO << "通知旧房间的对端：对方已转到其它房间";
-                    sendJson(oldPeer, byeMsg);
-                }
-            }
+            // 2) 一条连接只能属于一个房间：先从其它房间摘掉，并通知那边剩下的人
+            const Json::Value meJson = PeerJson(conn);
+            std::vector<TcpConnectionPtr> oldRest = removeFromOtherRooms(conn, roomId);
+            NotifyPeerLeft(oldRest, meJson, "switch");
 
             std::lock_guard<std::mutex> lock(g_rooms_mutex);
 
@@ -1406,70 +1506,51 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
             auto& clients = g_rooms[roomId];
 
             // 同一连接重复 join 同一房间时保持幂等：否则 clients 里会出现两个相同连接，
-            // size()==2 会让这条连接在"只有自己一人"的情况下收到发给自己的一对 start_call。
-            // 幂等路径同样要回 ack，而且必须如实告诉客户端"这里已经在通话中"。
+            // 房间人数会虚高、最后一个人可能永远等不到 peer_left。
             if (std::find(clients.begin(), clients.end(), conn) != clients.end()) {
                 LOG_INFO << "连接已在房间 " << roomId << " 中，忽略重复 join_room";
-                sendJoined(conn, roomId, clients.size(), clients.size() >= 2);
+                sendJoined(conn, roomId, clients, g_max_room_peers);
                 continue;
             }
 
-            if (clients.size() >= 2) {
-                LOG_INFO << "房间 " << roomId << " 已满，拒绝加入";
+            if (clients.size() >= g_max_room_peers) {
+                LOG_INFO << "房间 " << roomId << " 已满（" << clients.size() << "/"
+                         << g_max_room_peers << "），拒绝加入";
                 g_err_count[kErrRoomFull].fetch_add(1, std::memory_order_relaxed);
                 sendError(conn, "room_full", "房间已满");
                 continue;
             }
+
             clients.push_back(conn);
             SetConnRoomLocked(conn, roomId);  // 记进索引，转发/离开就不用再遍历所有房间
             LOG_INFO << "客户端 " << conn->peerAddress().toIpPort()
-                     << " 加入房间 " << roomId << "，当前人数 " << clients.size();
-            sendJoined(conn, roomId, clients.size(), clients.size() >= 2);
-            if (clients.size() == 2) {
-                TcpConnectionPtr initiator = clients[0];
-                TcpConnectionPtr responder = clients[1];
+                     << " 加入房间 " << roomId << "，当前人数 " << clients.size()
+                     << "/" << g_max_room_peers;
 
-                // 双方各自的身份，用来给对方显示真实姓名
-                ConnAuth aAuth, rAuth;
-                const bool aOk = GetAuth(initiator, &aAuth);
-                const bool rOk = GetAuth(responder, &rAuth);
-                const Json::Value aJson = aOk ? AuthToJson(aAuth) : GuestJson();
-                const Json::Value rJson = rOk ? AuthToJson(rAuth) : GuestJson();
+            // 给新人的 joined：里面带"已经在场的人"的名单，
+            // 新人据此为每个人建一条 PeerConnection 并主动发 offer。
+            // 不再有 start_call——建连方向永远是"后进来的 -> 先进来的"。
+            sendJoined(conn, roomId, clients, g_max_room_peers);
 
-                Json::Value startMsg;
-                startMsg["type"] = "start_call";
-                startMsg["initiator"] = true;
-                startMsg["peer"] = rJson;  // 发给 initiator 的，是对端(responder)的身份
-                // 凭据按各自身份生成：动态模式下 username 里带的 userId 就是收件人自己
-                const Json::Value iceForInitiator = buildIceServers(aAuth);
-                const Json::Value iceForResponder = buildIceServers(rAuth);
-                if (!iceForInitiator.isNull()) {
-                    startMsg["iceServers"] = iceForInitiator;
-                    LOG_INFO << "start_call 已注入 ICE 配置 ("
-                             << iceForInitiator.size() << " 个服务器)";
-                } else {
-                    LOG_WARN << "start_call 未注入 ICE 配置（g_turn_config 为空或无 iceServers）";
+            // 已经在场的人收到 peer_joined 后只需要等着收 offer（被动方）
+            if (clients.size() > 1) {
+                Json::Value joinedMsg;
+                joinedMsg["type"] = "peer_joined";
+                joinedMsg["peer"] = meJson;
+                const std::string frame = wrapWsFrame(joinedMsg.toStyledString());
+                for (const auto& c : clients) {
+                    if (c != conn && c->connected()) c->send(frame);
                 }
-                initiator->send(wrapWsFrame(startMsg.toStyledString()));
-
-                startMsg["initiator"] = false;
-                startMsg["peer"] = aJson;  // 发给 responder 的，是对端(initiator)的身份
-                if (!iceForResponder.isNull()) {
-                    startMsg["iceServers"] = iceForResponder;
-                } else {
-                    startMsg.removeMember("iceServers");
-                }
-                responder->send(wrapWsFrame(startMsg.toStyledString()));
-
-                LOG_INFO << "房间 " << roomId << " 已满，开始通话："
-                         << aJson["displayName"].asString() << " <-> "
-                         << rJson["displayName"].asString();
+                LOG_INFO << "已向 " << (clients.size() - 1) << " 人广播 peer_joined（"
+                         << meJson["displayName"].asString() << "）";
             }
             continue;
         }
 
         // 文字聊天：服务端只做两件事——限长 + 转发。服务端不存历史，
         // 客户端只保留本次通话的最近 100 条（刷新即清）。
+        // fwd 是"转发用的消息体"：定向消息直接原样转发字节，扇出消息才有必要重拼。
+        Json::Value fwd = root;
         if (type == "chat") {
             if (!root["text"].isString() || root["text"].asString().empty()) {
                 sendError(conn, "bad_request", "chat 消息缺少 text");
@@ -1482,99 +1563,125 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
                          << " 字节 -> " << text.size() << " 字节";
             }
             // 重新组包再转发：只透传 type 与 text，避免客户端塞别的字段进来
-            Json::Value out;
-            out["type"] = "chat";
-            out["text"] = text;
-            Json::StreamWriterBuilder writer;
-            writer["indentation"] = "";
-            decoded = Json::writeString(writer, out);
+            fwd = Json::Value();
+            fwd["type"] = "chat";
+            fwd["text"] = text;
         }
 
-        if (type == "offer" || type == "answer" || type == "ice" ||
-            type == "video_mute" || type == "mic_mute" || type == "chat") {
-            // 转发耗时：找对端（走房间索引，O(1)）+ 组帧 + 投递。
-            // 注意它包含日志开销，属于现状基线；LOG_PAYLOAD 关掉后这个数字应明显下降。
+        // ===== 转发 =====
+        // 两种模式：
+        //   1) 定向（offer/answer/ice）：必须带 to=<对端 peerId>，只投递给那一个人；
+        //      客户端同时带 from=<自己的 peerId>，服务端核对后**原样转发字节**。
+        //      ICE 是高频消息（每个连接 4 条/秒），不重新解析/拼装 JSON 能省一笔。
+        //   2) 扇出（chat/video_mute/mic_mute）：发给房里除自己以外的所有人，
+        //      from 由服务端补上（客户端填了也不采信）。
+        const bool addressed = (type == "offer" || type == "answer" || type == "ice");
+        const bool fanout = (type == "chat" || type == "video_mute" || type == "mic_mute");
+        if (addressed || fanout) {
+            // 转发耗时：找目标（走房间索引，O(最终人数≤8)）+ 组帧 + 投递。
             LatencyTimer forwardTimer(g_lat_forward);
-            TcpConnectionPtr target = nullptr;
-            {
-                std::lock_guard<std::mutex> lock(g_rooms_mutex);
-                std::string roomId;
-                std::vector<TcpConnectionPtr>* clients = RoomMembersLocked(conn, &roomId);
-                if (clients) {
-                    for (auto& c : *clients) {
-                        if (c != conn) {
-                            target = c;
-                            break;
+
+            const std::string myPeerId = PeerIdOf(conn);
+            if (myPeerId.empty()) {
+                LOG_WARN << "未认证连接试图转发 " << type << "，丢弃";
+                continue;
+            }
+
+            if (addressed) {
+                const std::string to = root.get("to", "").asString();
+                const std::string from = root.get("from", "").asString();
+                if (to.empty() || from != myPeerId) {
+                    sendError(conn, "bad_request",
+                              "转发消息必须带 to，且 from 必须等于自己的 peerId");
+                    continue;
+                }
+                TcpConnectionPtr target = nullptr;
+                {
+                    std::lock_guard<std::mutex> lock(g_rooms_mutex);
+                    std::string roomId;
+                    std::vector<TcpConnectionPtr>* clients =
+                        RoomMembersLocked(conn, &roomId);
+                    if (clients) {
+                        for (auto& c : *clients) {
+                            if (c == conn) continue;
+                            if (PeerIdOf(c) == to) {
+                                target = c;
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            if (!target || !target->connected()) {
-                LOG_WARN << "未找到配对客户端，丢弃消息";
-                continue;
-            }
-            // 背压：对端积压太多说明它读得太慢（或者连接已经半死不活）。
-            // 继续往里塞只会让服务端内存跟着涨，所以直接断开它。
-            const size_t backlog = target->outputBuffer()->readableBytes();
-            if (backlog > kSlowClientBytes) {
-                LOG_WARN << "对端发送缓冲积压 " << backlog << " 字节（阈值 "
-                         << kSlowClientBytes << "），判定为慢客户端并断开："
-                         << target->peerAddress().toIpPort();
-                g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
-                target->shutdown();
-                continue;
-            }
-            if (g_log_payload) {
-                LOG_INFO << "转发 " << type << " 长度=" << decoded.size()
-                         << " 内容预览: "
-                         << decoded.substr(0, std::min(decoded.size(), (size_t)100));
+                if (!target || !target->connected()) {
+                    LOG_INFO << "定向转发的目标 " << to << " 已不在房间里，通知发送方";
+                    sendError(conn, "peer_not_found", "对端已离开");
+                    continue;
+                }
+                // 背压：对端积压太多说明它读得太慢（或者连接已经半死不活）。
+                // 继续往里塞只会让服务端内存跟着涨，所以直接断开它。
+                const size_t backlog = target->outputBuffer()->readableBytes();
+                if (backlog > kSlowClientBytes) {
+                    LOG_WARN << "对端发送缓冲积压 " << backlog << " 字节（阈值 "
+                             << kSlowClientBytes << "），判定为慢客户端并断开："
+                             << target->peerAddress().toIpPort();
+                    g_err_count[kErrSlowClient].fetch_add(1, std::memory_order_relaxed);
+                    target->shutdown();
+                    continue;
+                }
+                if (g_log_payload) {
+                    LOG_INFO << "转发 " << type << " -> " << to << " 长度=" << decoded.size();
+                } else {
+                    LOG_DEBUG << "转发 " << type << " 长度=" << decoded.size();
+                }
+                const std::string frameData = wrapWsFrame(decoded);
+                if (frameData.empty()) {
+                    LOG_ERROR << "wrapWsFrame 生成空帧，丢弃消息，原始数据长度=" << decoded.size();
+                } else {
+                    target->send(frameData);
+                }
             } else {
-                LOG_DEBUG << "转发 " << type << " 长度=" << decoded.size();
-            }
-            std::string frameData = wrapWsFrame(decoded);
-            if (frameData.empty()) {
-                LOG_ERROR << "wrapWsFrame 生成空帧，丢弃消息，原始数据长度=" << decoded.size();
-            } else {
-                target->send(frameData);
-                LOG_DEBUG << "转发 " << type << " 成功，帧长度=" << frameData.size();
+                fwd["from"] = myPeerId;
+                std::vector<TcpConnectionPtr> targets;
+                {
+                    std::lock_guard<std::mutex> lock(g_rooms_mutex);
+                    std::string roomId;
+                    std::vector<TcpConnectionPtr>* clients =
+                        RoomMembersLocked(conn, &roomId);
+                    if (clients) {
+                        for (auto& c : *clients) {
+                            if (c != conn) targets.push_back(c);
+                        }
+                    }
+                }
+                LOG_DEBUG << "扇出 " << type << " 给 " << targets.size() << " 人";
+                BroadcastTo(targets, fwd);
             }
             continue;
         }
 
-        if (type == "bye") {
-            LOG_INFO << "客户端 " << conn->peerAddress().toIpPort() << " 请求挂断";
+        if (type == "bye" || type == "leave_room") {
+            // 多人房间里"挂断"就是"离开房间"：拆掉自己和所有人的连接，
+            // 通知剩下的人，然后回到侧边栏。房间本身留在数据库里，随时能再进。
+            // bye 保留为别名——老页面/老脚本还在发它。
+            LOG_INFO << "客户端 " << conn->peerAddress().toIpPort() << " 请求离开房间（"
+                     << type << "）";
             {
                 std::lock_guard<std::mutex> lock(g_bye_mutex);
                 if (g_bye_processed.find(conn) != g_bye_processed.end()) {
                     LOG_WARN << "连接 " << conn->peerAddress().toIpPort()
-                             << " 的 bye 已处理过，忽略重复请求";
+                             << " 的 bye/leave_room 已处理过，忽略重复请求";
                     continue;
                 }
                 g_bye_processed.insert(conn);
             }
-            TcpConnectionPtr peer = removeFromRoom(conn);
+            const Json::Value meJson = PeerJson(conn);
+            std::vector<TcpConnectionPtr> rest = removeFromRoom(conn);
             if (conn && conn->connected()) {
                 Json::Value ackMsg;
                 ackMsg["type"] = "bye_ack";
                 conn->send(wrapWsFrame(ackMsg.toStyledString()));
                 LOG_INFO << "发送 bye_ack 给 " << conn->peerAddress().toIpPort();
             }
-            if (peer && peer->connected()) {
-                bool peerHasBye = false;
-                {
-                    std::lock_guard<std::mutex> lock(g_bye_mutex);
-                    peerHasBye = (g_bye_processed.find(peer) != g_bye_processed.end());
-                }
-                if (!peerHasBye) {
-                    Json::Value byeMsg;
-                    byeMsg["type"] = "bye";
-                    peer->send(wrapWsFrame(byeMsg.toStyledString()));
-                    LOG_INFO << "转发 bye 给对方 " << peer->peerAddress().toIpPort();
-                } else {
-                    LOG_INFO << "对方 " << peer->peerAddress().toIpPort()
-                             << " 已处理过 bye，不再转发";
-                }
-            }
+            NotifyPeerLeft(rest, meJson, type == "leave_room" ? "left" : "bye");
             continue;
         }
     }
@@ -1673,6 +1780,17 @@ int main() {
     if (const char* p = ::getenv("LOG_PAYLOAD")) {
         const std::string flag(p);
         g_log_payload = (flag == "1" || flag == "true" || flag == "yes");
+    }
+    // 房间人数上限：Mesh 下每多一个人，各端上行就要多一路，4~6 是实用区间。
+    // 默认 4；允许调到 2~8，超出范围直接夹紧（不报错，避免部署时配错起不来）。
+    if (const char* n = ::getenv("MAX_ROOM_PEERS")) {
+        const int v = ::atoi(n);
+        if (v >= 2 && v <= 8) {
+            g_max_room_peers = static_cast<size_t>(v);
+        } else {
+            LOG_WARN << "MAX_ROOM_PEERS=" << n << " 不在 2~8 内，仍用默认值 "
+                     << g_max_room_peers;
+        }
     }
     if (g_auth_required) {
         if (g_jwt_secret.size() < 32) {
@@ -1785,6 +1903,7 @@ int main() {
                  << (g_turn_config.get("secret", "").asString().empty() ? "（静态凭据）"
                                                                         : "（临时凭据）");
     }
+    LOG_INFO << "房间人数上限：" << g_max_room_peers << " 人（MAX_ROOM_PEERS 可调，2~8）";
     LOG_INFO << "WebSocket 心跳：每 30 秒 ping，连续两次无 pong 回收连接";
     LOG_INFO << "鉴权：" << (g_auth_required ? "开启（需在 5 秒内 auth）" : "关闭（匿名模式）");
     LOG_INFO << "指标接口：/stats（JSON）、/metrics（Prometheus 文本）"
