@@ -414,17 +414,21 @@ function killAll() {
       "[...document.querySelectorAll('#chatList .chat-msg')].some(el => el.textContent.includes('三方你好'))",
       15000, 'C 收到消息'));
 
-    console.log('\n-- 有人离开 --');
-    await click(pc, '#leaveBtn');
+    console.log('\n-- 有人离开（主对端 B 先离场，验证主卡片接管无冻帧）--');
+    await click(pb, '#leaveBtn');
     await sleep(500);
-    const leaveConfirm = await pc.evaluate("!!document.querySelector('.confirm-ok, #confirmOk')");
-    if (leaveConfirm) await pc.evaluate("document.querySelector('.confirm-ok, #confirmOk').click()");
-    ok('C 退出后 A 只剩 1 条连接',
+    const leaveConfirm = await pb.evaluate("!!document.querySelector('.confirm-ok, #confirmOk')");
+    if (leaveConfirm) await pb.evaluate("document.querySelector('.confirm-ok, #confirmOk').click()");
+    ok('主对端 B 退出后 A 只剩 1 条连接',
       await waitFor(pa, 'meshPeers.size === 1', 25000, 'A 的 meshPeers=1'));
-    ok('C 退出后 A 的多余视频卡被移除',
+    ok('B 退出后 A 的多余视频卡被移除（C 提升到主卡片）',
       await waitFor(pa, "document.querySelectorAll('#videoGrid .mesh-tile').length === 0", 15000, 'A 的 mesh-tile 归零'));
-    ok('A 与 B 仍在通话中',
-      (await pa.evaluate('inCall')) === true && (await pb.evaluate('inCall')) === true);
+    ok('A 剩余对端 C 已接管主卡片（useLegacyCard=true）',
+      (await pa.evaluate("meshPeers.values().next().value.useLegacyCard")) === true);
+    ok('A 的主卡片 #remoteVideo 正常渲染 C 的画面（videoWidth > 0）',
+      await waitFor(pa, "document.querySelector('#remoteVideo') && document.querySelector('#remoteVideo').videoWidth > 0", 15000, 'A 主卡片渲染 C'));
+    ok('A 与 C 仍在通话中',
+      (await pa.evaluate('inCall')) === true && (await pc.evaluate('inCall')) === true);
     ok('A 的状态文案提到了对方离开', await waitFor(pa,
       "/离开|挂断/.test(document.querySelector('#status').textContent)", 10000, 'A 的状态文案'));
 
@@ -433,8 +437,8 @@ function killAll() {
     await sleep(800);
     ok('A 挂断后连接全部关闭',
       (await pa.evaluate('meshPeers.size')) === 0 && (await pa.evaluate('inCall')) === false);
-    ok('B 收到 A 离开（连接也清了）',
-      await waitFor(pb, 'meshPeers.size === 0', 20000, 'B 的 meshPeers 归零'));
+    ok('C 收到 A 离开（连接也清了）',
+      await waitFor(pc, 'meshPeers.size === 0', 20000, 'C 的 meshPeers 归零'));
   } catch (e) {
     fail++;
     console.log('FAIL  脚本抛出异常: ' + e.message);

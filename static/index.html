@@ -1502,10 +1502,15 @@
     //
     // remoteAudioUnmuted：对端每次重新协商（开摄像头、静音切换）都会再触发 ontrack，
     // 如果每次都重新走静音兜底，用户刚点开的声音会被立刻静音回去。点过一次就一直算"要声音"。
-    // 偶发场景：远端流已在解码但 <video> 元素仍停在 videoWidth===0（首帧与 play() 竞争）。
-    // 600ms 后自检一次：若仍绑定同一条流、存在活跃视频轨且宽仍为 0（或暂停），补调一次 play()。
-    function scheduleVideoPlayRetry(videoEl, stream, onMutedFallback) {
+    // 偶发场景（Chromium 已知坑）：远端流已在解码（framesDecoded>0）但 <video> 卡在
+    // readyState=0 / videoWidth=0（尤其音频轨先到且处于 muted 状态时，v.play() 的 Promise
+    // 甚至会永久 pending）。因此必须在 await v.play() 之前调度本看门狗：
+    // 800ms / 1800ms / 3000ms 阶梯自检，videoWidth===0 时重绑 srcObject 唤醒管线，
+    // 第二次仍未出帧则走静音兜底。
+    function scheduleVideoPlayRetry(videoEl, stream, onMutedFallback, attempt = 0) {
         if (!videoEl || !stream) return;
+        const delays = [800, 1800, 3000];
+        if (attempt >= delays.length) return;
         if (videoEl._playRetryTimer) clearTimeout(videoEl._playRetryTimer);
         videoEl._playRetryTimer = setTimeout(() => {
             videoEl._playRetryTimer = null;
@@ -1514,37 +1519,50 @@
                 stream.getVideoTracks().some((t) => t.readyState === 'live' && t.enabled);
             if (!hasLiveVideo) return;
             if (videoEl.videoWidth > 0 && !videoEl.paused) return;
+            if (videoEl.videoWidth === 0) {
+                if (attempt >= 1 && !videoEl.muted) {
+                    videoEl.muted = true;
+                    if (typeof onMutedFallback === 'function') onMutedFallback();
+                }
+                videoEl.srcObject = null;
+                videoEl.srcObject = stream;
+            }
             videoEl.play().catch(() => {
                 if (videoEl.srcObject !== stream) return;
                 videoEl.muted = true;
                 videoEl.play().catch(() => {});
                 if (typeof onMutedFallback === 'function') onMutedFallback();
             });
-        }, 600);
+            scheduleVideoPlayRetry(videoEl, stream, onMutedFallback, attempt + 1);
+        }, delays[attempt]);
     }
 
     async function attachRemoteStream(stream) {
         const v = $('remoteVideo');
-        v.srcObject = stream;
+        const showUnmute = () => { if (!remoteAudioUnmuted) $('unmuteBtn').classList.add('show'); };
+        // 音视频轨各触发一次 ontrack，若已绑定同一条 stream 则不重复赋值，避免打断正常播放报 AbortError
+        if (v.srcObject !== stream) v.srcObject = stream;
         if (remoteAudioUnmuted) {
             v.muted = false;
             $('unmuteBtn').classList.remove('show');
-            v.play().catch((e) => console.warn('远端恢复播放失败', e));
             scheduleVideoPlayRetry(v, stream);
+            if (v.paused) v.play().catch((e) => console.warn('远端恢复播放失败', e));
             return;
         }
+        // 必须在 await v.play() 之前挂看门狗，防止 play() 在 readyState=0 时永久 pending
+        scheduleVideoPlayRetry(v, stream, showUnmute);
+        if (!v.paused && v.readyState >= 2) return;
         try {
             await v.play();
-            $('unmuteBtn').classList.remove('show');
+            if (v.srcObject === stream && !v.muted) $('unmuteBtn').classList.remove('show');
         } catch (e) {
+            // 若是被看门狗重绑 srcObject 打断（AbortError）且看门狗已接管，不再误告警
+            if (e && e.name === 'AbortError') return;
             console.warn('远端自动播放被拦下，先静音播放', e);
             v.muted = true;
             try { await v.play(); } catch (_) { /* 还是失败就先放着，用户点按钮会再试 */ }
-            $('unmuteBtn').classList.add('show');
+            showUnmute();
         }
-        scheduleVideoPlayRetry(v, stream, () => {
-            if (!remoteAudioUnmuted) $('unmuteBtn').classList.add('show');
-        });
     }
 
     // 用户点「点一下开启声音」：之后这条通话再也不做静音兜底
@@ -1805,21 +1823,26 @@
     // 挂载某个对端的远端流（原 attachRemoteStream 的多对端版本）
     async function attachRemoteStreamFor(entry) {
         const card = tileOf(entry);
-        const v = entry.useLegacyCard ? $('remoteVideo') : entry.videoEl;
-        v.srcObject = entry.stream;
         entry.idleEl = entry.idleEl || null;
         if (entry.useLegacyCard) {
             await attachRemoteStream(entry.stream);
             return;
         }
-        // 第二个人起的画面不抢音频焦点：先带声音播，被拦就静音播
-        try {
-            await v.play();
-        } catch (e) {
-            v.muted = true;
-            v.play().catch(() => {});
-        }
+        const v = entry.videoEl;
+        if (v.srcObject !== entry.stream) v.srcObject = entry.stream;
+        // 同样在 await v.play() 之前挂看门狗
         scheduleVideoPlayRetry(v, entry.stream);
+        // 第二个人起的画面不抢音频焦点：先带声音播，被拦就静音播
+        if (v.paused || v.readyState < 2) {
+            try {
+                await v.play();
+            } catch (e) {
+                if (!e || e.name !== 'AbortError') {
+                    v.muted = true;
+                    v.play().catch(() => {});
+                }
+            }
+        }
         if (entry.idleEl) entry.idleEl.classList.remove('active');
         card.classList.add('connected');
     }
@@ -1840,7 +1863,8 @@
     }
 
     function createPeer(peerId, name) {
-        const useLegacyCard = meshPeers.size === 0;
+        const hasLegacy = Array.from(meshPeers.values()).some((e) => e.useLegacyCard);
+        const useLegacyCard = !hasLegacy;
         const pc = new RTCPeerConnection(ICE_CONFIG);
         const entry = {
             peerId,
@@ -1937,9 +1961,35 @@
     function closePeer(peerId) {
         const entry = meshPeers.get(peerId);
         if (!entry) return;
+        const wasLegacy = entry.useLegacyCard === true;
         try { entry.pc.close(); } catch (e) { /* 已经关了 */ }
+        if (entry.videoEl && entry.videoEl._playRetryTimer) {
+            clearTimeout(entry.videoEl._playRetryTimer);
+            entry.videoEl._playRetryTimer = null;
+        }
         if (entry.tile && entry.tile.parentNode) entry.tile.parentNode.removeChild(entry.tile);
         meshPeers.delete(peerId);
+        if (wasLegacy) {
+            // 主卡片对端离开：先清掉旧画面防止残留最后一帧；若房内还有别人，把下一个对端提升进主卡片
+            const rv = $('remoteVideo');
+            if (rv) {
+                if (rv._playRetryTimer) { clearTimeout(rv._playRetryTimer); rv._playRetryTimer = null; }
+                rv.srcObject = null;
+            }
+            const next = primaryEntry();
+            if (next && !next.useLegacyCard) {
+                if (next.videoEl && next.videoEl._playRetryTimer) {
+                    clearTimeout(next.videoEl._playRetryTimer);
+                    next.videoEl._playRetryTimer = null;
+                }
+                if (next.tile && next.tile.parentNode) next.tile.parentNode.removeChild(next.tile);
+                next.tile = null;
+                next.videoEl = null;
+                next.idleEl = null;
+                next.useLegacyCard = true;
+                if (next.stream) attachRemoteStreamFor(next);
+            }
+        }
         syncPrimaryUI();
     }
 
