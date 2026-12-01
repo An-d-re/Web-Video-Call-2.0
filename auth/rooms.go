@@ -117,6 +117,18 @@ func (f *pwdFailCounter) reset(key string) {
 	delete(f.m, key)
 }
 
+// GC 清理已过惩罚窗口的条目，避免不同房间反复输错口令导致 map 长期增长。
+func (f *pwdFailCounter) GC() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := time.Now()
+	for k, e := range f.m {
+		if now.After(e.resetAt) {
+			delete(f.m, k)
+		}
+	}
+}
+
 // ---------------- 接口实现 ----------------
 
 type roomResp struct {

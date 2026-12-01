@@ -53,6 +53,7 @@ func main() {
 				srv.loginIP.GC(time.Hour)
 				srv.loginByUser.GC(time.Hour)
 				srv.registerIP.GC(time.Hour)
+				srv.roomPwdFails.GC()
 			}
 		}
 	}()

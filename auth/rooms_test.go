@@ -283,3 +283,19 @@ func TestGenerateRoomIDUnique(t *testing.T) {
 		seen[id] = true
 	}
 }
+
+// 房间口令失败计数器的 GC 必须清理已过期条目、保留仍在惩罚期内的条目
+func TestPwdFailCounterGC(t *testing.T) {
+	c := newPwdFailCounter()
+	c.m["expired"] = &pwdFailEntry{count: 3, resetAt: time.Now().Add(-time.Second)}
+	c.m["active"] = &pwdFailEntry{count: 2, resetAt: time.Now().Add(time.Minute)}
+
+	c.GC()
+
+	if _, ok := c.m["expired"]; ok {
+		t.Fatalf("GC 未清理已过期条目")
+	}
+	if _, ok := c.m["active"]; !ok {
+		t.Fatalf("GC 误删了未过期条目")
+	}
+}
