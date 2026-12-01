@@ -402,6 +402,17 @@ function killAll() {
     ok('三人时采集分辨率降到 480p 以内',
       Number(settings.height || 0) > 0 && Number(settings.height) <= 480 && Number(settings.width) <= 640, settings);
 
+    // 三人质量面板应显示对端切换按钮，点击后切换到另一名成员
+    const peerBtnBefore = await waitFor(pa,
+      "document.querySelector('#statsPeerRow') && getComputedStyle(document.querySelector('#statsPeerRow')).display !== 'none' ? document.querySelector('#statsPeerBtn').textContent : null",
+      10000, 'A 的多人质量面板切换按钮');
+    await click(pa, '#statsPeerBtn');
+    await sleep(200);
+    const peerBtnAfter = await pa.evaluate("document.querySelector('#statsPeerBtn').textContent");
+    ok('三人质量面板支持切换查看不同对端',
+      !!peerBtnBefore && !!peerBtnAfter && peerBtnBefore !== peerBtnAfter,
+      { before: peerBtnBefore, after: peerBtnAfter });
+
     console.log('\n-- 聊天三方互通 --');
     await click(pa, '#chatBtn');
     await waitFor(pa, "document.querySelector('#chatDrawer').classList.contains('show')", 5000, 'A 的聊天抽屉');
