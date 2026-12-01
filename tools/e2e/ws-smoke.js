@@ -418,8 +418,54 @@ function get(p) {
       { fromMetrics: wsLine ? Number(wsLine[1]) : null, fromStats: j3 ? j3.connections.ws : null });
   }
 
+  // 20. WS 防 DoS：单帧 > 1 MiB 或分片重组总长 > 1 MiB 必须被拒并断连
+  const big1 = new Client('big1');
+  await big1.connect();
+  big1.send({ type: 'auth', token: accessToken(91, 'big1') });
+  await big1.wait(isType('auth_ok'));
+  big1.ws.send('A'.repeat(1024 * 1024 + 128));
+  const bigErr1 = await big1.wait((m) => m.type === 'error' && m.code === 'message_too_large', 4000, true);
+  await new Promise((r) => setTimeout(r, 200));
+  ok('超 1 MiB 单帧 -> message_too_large 且断连', !!bigErr1 && big1.closed,
+    { err: bigErr1, closed: big1.closed });
 
-  [bad, confused, sneak, alice, bob, carol, mute, flood].forEach((c) => c.close());
+  // 分片重组超 1 MiB：手拼 3 个 400 KiB 掩码分片（FIN=0 opcode=1 → FIN=0 opcode=0 → FIN=1 opcode=0）
+  const big2 = new Client('big2');
+  await big2.connect();
+  big2.send({ type: 'auth', token: accessToken(92, 'big2') });
+  await big2.wait(isType('auth_ok'));
+  const makeMaskedFrame = (fin, opcode, payloadBuf) => {
+    const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+    const len = payloadBuf.length;
+    let hdr;
+    if (len < 126) {
+      hdr = Buffer.from([(fin ? 0x80 : 0) | opcode, 0x80 | len]);
+    } else if (len <= 65535) {
+      hdr = Buffer.alloc(4);
+      hdr[0] = (fin ? 0x80 : 0) | opcode;
+      hdr[1] = 0x80 | 126;
+      hdr.writeUInt16BE(len, 2);
+    } else {
+      hdr = Buffer.alloc(10);
+      hdr[0] = (fin ? 0x80 : 0) | opcode;
+      hdr[1] = 0x80 | 127;
+      hdr.writeUInt32BE(0, 2);
+      hdr.writeUInt32BE(len, 6);
+    }
+    const body = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) body[i] = payloadBuf[i] ^ mask[i & 3];
+    return Buffer.concat([hdr, mask, body]);
+  };
+  const chunk = Buffer.alloc(400 * 1024, 0x42);
+  big2.ws._socket.write(makeMaskedFrame(false, 1, chunk));
+  big2.ws._socket.write(makeMaskedFrame(false, 0, chunk));
+  big2.ws._socket.write(makeMaskedFrame(true, 0, chunk));
+  const bigErr2 = await big2.wait((m) => m.type === 'error' && m.code === 'message_too_large', 4000, true);
+  await new Promise((r) => setTimeout(r, 200));
+  ok('分片重组超 1 MiB -> message_too_large 且断连', !!bigErr2 && big2.closed,
+    { err: bigErr2, closed: big2.closed });
+
+  [bad, confused, sneak, alice, bob, carol, mute, flood, big1, big2].forEach((c) => c.close());
 
   console.log(`\n合计: ${pass} 通过, ${fail} 失败${skipped ? ', ' + skipped + ' 跳过' : ''}`);
   process.exit(fail === 0 ? 0 : 1);

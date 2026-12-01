@@ -414,11 +414,11 @@ node tools/e2e/e2e-fullstack.js <IP>          # 35 项接线检查
 
 | 命令 | 检查什么 | 上次实测 |
 |---|---|---|
-| `node tools/e2e/ws-smoke.js <IP> 8888` | 信令协议状态机（含 4 人容量上限、定向转发 `to/from` 校验、扇出、`leave_room`）+ TURN 凭据签发 + 聊天截断 + `/stats` `/metrics` + 限流 | 52/52 |
+| `node tools/e2e/ws-smoke.js <IP> 8888` | 信令协议状态机（含 4 人容量上限、定向转发 `to/from` 校验、扇出、`leave_room`、1 MiB 帧/分片防 DoS）+ TURN 凭据签发 + 聊天截断 + `/stats` `/metrics` + 限流 | 54/54 |
 | `node tools/e2e/e2e-fullstack.js <IP>` | nginx 反代 + Go 认证 + PostgreSQL + wss 升级 + 新协议入房/定向转发 | 35/35 |
 | `node tools/e2e/browser-e2e.js <IP>` | 1:1 真实浏览器里的 getUserMedia、SDP/ICE、远端画面、屏幕共享、质量面板、聊天、设备切换、手机布局、挂断 | 57/57（P2P） |
 | `node tools/e2e/browser-e2e.js <IP> --relay` | 同上，但强制 `iceTransportPolicy: 'relay'`，媒体必须经 TURN | 62/62（Mesh 改造后复测） |
-| `node tools/e2e/mesh-e2e.js <IP>` | 3 人真实浏览器 Mesh 通话：依次入房、三方互见两路远端画面、房间聊天、第 3 人退房收格 | 24/24 |
+| `node tools/e2e/mesh-e2e.js <IP>` | 3 人真实浏览器 Mesh 通话：依次入房、三方互见两路远端画面、房间聊天、主对端离场自动提升接管无冻帧 | 26/26 |
 | `node tools/e2e/graceful-restart.js <IP> 8888` | 重启服务端时客户端收到 `server_shutdown`、按提示重连、状态归零 | 6/6 |
 | `node tools/e2e/graceful-restart.js <IP> 8888 --hard` | 用 `SIGKILL` 模拟 OOM：客户端收不到通知，靠退避在 10 秒内恢复 | 5/5 |
 | `node tools/ops/pg-outage-drill.js <IP> 8888` | 数据库停机期间通话不断、`/api/health` 报 503、恢复后写路径回归 | 9/9 |
@@ -571,6 +571,7 @@ WebSocket 文本帧，JSON，字段 `type` 区分。转发消息分为两类：
 | `bad_request` | `chat` 缺少有效 `text`，或定向消息缺 `to`、`from` 与自己的 `peerId` 不一致（防冒名） |
 | `peer_not_found` | 定向转发的 `to` 对端已不在当前房间里 |
 | `rate_limited` | 单连接消息速率超过 60 条/秒（突发 120），回错后断开连接 |
+| `message_too_large` | WebSocket 单帧、分片重组总长或单连接原始帧缓冲超过 1 MiB，回错后断开连接 |
 
 > 房间不存在、密码错误、房间号被占用等**属于 auth 服务的 HTTP 错误码**（`room_not_found` / `bad_password` / `too_many_attempts` / `not_owner`），不出现在 WS 协议里——因为信令服务根本不知道房间是否存在。
 

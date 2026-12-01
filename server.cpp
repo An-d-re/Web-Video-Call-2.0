@@ -835,13 +835,18 @@ struct ParsedFrame {
     uint8_t opcode = 0;
     bool fin = true;
     bool valid = false;
+    bool tooLarge = false;
     size_t consumed = 0;  // 该帧消耗的原始字节数（含头部和mask）
 };
+
+// 单帧、分片重组总长与单连接原始字节缓冲统一限制在 1 MiB（正常 SDP/ICE 仅几 KB），
+// 防止恶意客户端发送声明超大长度的畸形帧或无限续传帧打爆内存。
+constexpr uint64_t kMaxWsMessageBytes = 1024 * 1024;
 
 ParsedFrame parseWsFrame(const std::string& msg) {
     ParsedFrame result;
     const uint8_t* data = (const uint8_t*)msg.data();
-    int len = msg.size();
+    size_t len = msg.size();
     if (len < 2) return result;
 
     uint8_t first_byte = data[0];
@@ -850,11 +855,11 @@ ParsedFrame parseWsFrame(const std::string& msg) {
 
     uint64_t payload_len = data[1] & 0x7F;
     bool masked = (data[1] & 0x80) != 0;
-    int offset = 2;
+    size_t offset = 2;
 
     if (payload_len == 126) {
         if (len < 4) return result;
-        payload_len = (data[2] << 8) | data[3];
+        payload_len = (static_cast<uint64_t>(data[2]) << 8) | data[3];
         offset = 4;
     } else if (payload_len == 127) {
         if (len < 10) return result;
@@ -865,10 +870,10 @@ ParsedFrame parseWsFrame(const std::string& msg) {
         offset = 10;
     }
 
-    // 拒绝超大的 payload（防止 uint64_t → int 溢出和内存耗尽）
-    const uint64_t MAX_PAYLOAD = 16 * 1024 * 1024;  // 16MB
-    if (payload_len > MAX_PAYLOAD) {
-        LOG_WARN << "WebSocket payload " << payload_len << " exceeds max " << MAX_PAYLOAD;
+    // 拒绝超大的 payload（防止溢出和内存耗尽）；由调用方直接断连，不放回缓冲
+    if (payload_len > kMaxWsMessageBytes) {
+        LOG_WARN << "WebSocket payload " << payload_len << " exceeds max " << kMaxWsMessageBytes;
+        result.tooLarge = true;
         return result;
     }
 
@@ -880,8 +885,8 @@ ParsedFrame parseWsFrame(const std::string& msg) {
     }
 
     if (static_cast<uint64_t>(len) < static_cast<uint64_t>(offset) + payload_len) {
-        LOG_WARN << "WebSocket 帧不完整: 需要 " << (offset + payload_len)
-                 << " 字节, 实际 " << len;
+        LOG_DEBUG << "WebSocket 帧不完整: 需要 " << (offset + payload_len)
+                  << " 字节, 实际 " << len;
         return result;
     }
 
@@ -895,10 +900,10 @@ ParsedFrame parseWsFrame(const std::string& msg) {
 }
 
 // ========== 处理 WebSocket 帧（含分片重组） ==========
-// 返回完整的消息内容；如果还在等待更多分片，返回空字符串
+// 返回完整的消息内容；如果还在等待更多分片或已触发超限断连，返回空字符串
 // 对于控制帧（ping/pong/close），直接在函数内处理并返回空字符串
-std::string handleWsFrame(const TcpConnectionPtr& conn, const std::string& rawData) {
-    ParsedFrame frame = parseWsFrame(rawData);
+std::string handleWsFrame(const TcpConnectionPtr& conn, const ParsedFrame& frame, bool* fatalError) {
+    if (fatalError) *fatalError = false;
     if (!frame.valid) return "";
 
     // 控制帧处理
@@ -946,6 +951,13 @@ std::string handleWsFrame(const TcpConnectionPtr& conn, const std::string& rawDa
         auto it = g_frame_buffers.find(conn);
         if (it == g_frame_buffers.end() || !it->second.fragmenting) {
             LOG_WARN << "收到意外的延续帧，丢弃";
+            return "";
+        }
+        if (it->second.buffer.size() + frame.payload.size() > kMaxWsMessageBytes) {
+            LOG_WARN << "WebSocket 分片重组总长度超过上限 " << kMaxWsMessageBytes
+                     << " 字节，断开连接: " << conn->peerAddress().toIpPort();
+            g_frame_buffers.erase(it);
+            if (fatalError) *fatalError = true;
             return "";
         }
         it->second.buffer += frame.payload;
@@ -1341,8 +1353,20 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
     // 循环解析所有完整帧（处理 TCP 合并帧的场景）
     while (!msg.empty()) {
         ParsedFrame frame = parseWsFrame(msg);
+        if (frame.tooLarge) {
+            LOG_WARN << "收到超长 WebSocket 帧，断开连接: " << conn->peerAddress().toIpPort();
+            sendError(conn, "message_too_large", "消息超过单条上限（1 MiB）");
+            conn->shutdown();
+            return;
+        }
         if (!frame.valid) {
-            // 不完整帧 → 缓冲起来等下次数据
+            // 不完整帧 → 缓冲起来等下次数据（仍限制上限，防畸形长包拖爆内存）
+            if (msg.size() > kMaxWsMessageBytes + 16) {
+                LOG_WARN << "原始帧缓冲超过上限，断开连接: " << conn->peerAddress().toIpPort();
+                sendError(conn, "message_too_large", "消息超过单条上限（1 MiB）");
+                conn->shutdown();
+                return;
+            }
             if (!msg.empty()) {
                 std::lock_guard<std::mutex> lock(g_raw_buffer_mutex);
                 g_raw_buffer[conn] = std::move(msg);
@@ -1350,8 +1374,14 @@ void onMessage(const TcpConnectionPtr& conn, Buffer* buf, Timestamp) {
             return;
         }
 
-        std::string decoded = handleWsFrame(conn, msg.substr(0, frame.consumed));
+        bool frameFatal = false;
+        std::string decoded = handleWsFrame(conn, frame, &frameFatal);
         msg.erase(0, frame.consumed);
+        if (frameFatal) {
+            sendError(conn, "message_too_large", "分片消息总长度超过上限（1 MiB）");
+            conn->shutdown();
+            return;
+        }
 
         if (decoded.empty()) continue;  // 控制帧或分片等待中
 
