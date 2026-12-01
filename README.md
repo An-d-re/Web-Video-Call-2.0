@@ -1,26 +1,27 @@
-# WebRTC 一对一视频通话
+# WebRTC 视频通话（一对一 / 多人 Mesh）
 
-基于房间的一对一实时音视频通话。信令走 WebSocket，媒体优先 P2P 直连，P2P 打不通时经 TURN 中继。
+基于房间的实时音视频通话，支持一对一及 3~4 人 Mesh 多人通话。信令走 WebSocket，媒体优先 P2P 直连，P2P 打不通时经 TURN 中继。
 
-领域术语（房间、发起方/响应方、设备状态、重协商等）见 [`CONTEXT.md`](CONTEXT.md)。
+领域术语（房间、Mesh、定向转发、扇出、peerId、设备状态、重协商等）见 [`CONTEXT.md`](CONTEXT.md)。
 
 ## 架构
 
 ```
                     ┌──────────────────────────────┐
    浏览器 A ────┐   │  nginx (443, TLS)            │
-   (HTTPS/WSS)  ├──▶│   /      → static/index.html │
-                │   │   /ws    → 127.0.0.1:8888   │
-   浏览器 B ────┘   └──────────────┬───────────────┘
+   浏览器 B ────┼──▶│   /      → static/index.html │
+   浏览器 C ────┘   │   /api/* → 127.0.0.1:8080    │
+   (HTTPS/WSS)      │   /ws    → 127.0.0.1:8888    │
+                    └──────────────┬───────────────┘
                                    │ WebSocket（信令）
                           ┌────────▼─────────────┐
-                          │ server.cpp  C++/muduo│  房间管理 + 消息转发
-                          │ 端口 8888            │  下发 ICE 配置
+                          │ server.cpp  C++/muduo│  房间管理 + 定向转发 / 扇出
+                          │ 端口 8888            │  下发名单与 ICE 配置
                           └──────────────────────┘
-   浏览器 A ◀──────── 媒体：P2P 直连 或 TURN(coturn) 中继 ────────▶ 浏览器 B
+   浏览器 A/B/C ◀─── 媒体：P2P Mesh 直连 或 TURN(coturn) 中继 ───▶ 互连
 ```
 
-**服务端不碰媒体**，只做两件事：维护「房间 → 最多 2 条连接」的映射，以及在两端之间转发信令。
+**服务端不碰媒体**，只做两件事：维护「房间 → 最多 4 条连接（可通过 `MAX_ROOM_PEERS` 调整，范围 2~8）」的映射，以及在成员之间做定向转发（SDP/ICE）与房间内扇出（聊天/静音状态）。
 
 ## 目录结构
 
@@ -31,7 +32,7 @@
 | `tests/jwt_selftest.cpp` | JWT 验签的跨语言自检程序（对照 Go 生成的向量） |
 | `tests/jwt_vectors.json` | 由 `auth/vectors_test.go` 生成，勿手改 |
 | `tools/dev-gateway/` | 本地开发网关（静态托管 + `/api` 反代 + 假信令），仅本地用 |
-| `tools/e2e/` | 三层端到端测试：信令协议冒烟、全栈接线、真实浏览器通话（说明见 `tools/e2e/README.md`） |
+| `tools/e2e/` | 四层端到端测试：信令协议冒烟、全栈接线、1:1 与 3 人 Mesh 浏览器通话、优雅下线（说明见 `tools/e2e/README.md`） |
 | `tools/load/` | 压测客户端：走真实业务路径的信令压测 + 服务端 `/stats` 采样（说明见 `tools/load/README.md`） |
 | `tools/ops/` | 运维演练：备份恢复校验、数据库停机演练、长稳采样器 |
 | `auth/` | 认证服务（Go + PostgreSQL）：注册/登录/刷新/登出 |
@@ -50,8 +51,9 @@
 | `docs/multiparty-sfu-design.md` | 详细设计：多人通话 / 直播（Mesh→SFU、房间调度、扇出控制、直播分层） |
 | `docs/demo-script.md` | **演示脚本**：答辩/汇报用的 8 分钟流程 + 兜底预案 + 加分材料 |
 | `docs/loadtest-report.md` | **压测报告**：零基础入门（看哪些参数、用什么工具、怎么做）+ 四组场景数据、Nagle 40ms 等三个发现、容量推算 + 手把手复现 |
+| `docs/soak-report.md` | **长稳基线报告**：15 分钟长稳实测（稳态 RSS +0.11 MB、fd 零增长、零错误）与稳态窗口判据 |
 | `docs/runbook.md` | **运维手册**：系统全貌、日常操作、15 类故障的「怎么判断→怎么处置」、发布与回滚、证书、容量 |
-| `docs/ops-drills.md` | **演练记录**：备份恢复、优雅下线、SIGKILL、数据库停机四次演练的实测结果 |
+| `docs/ops-drills.md` | **演练记录**：备份恢复、优雅下线、SIGKILL、数据库停机与长稳基线的实测结果 |
 
 ## 依赖
 
@@ -184,8 +186,8 @@ export COOKIE_SECURE=false
 房间页 index.html
    │ ① 页面加载：POST /api/refresh（带 Cookie）换回 accessToken，失败则回登录页
    │ ② 连上 WS 后立刻发 {"type":"auth","token":...}
-   │ ③ 收到 auth_ok 才发 join_room（服务端要求 5 秒内完成鉴权）
-   │ ④ joined 回 self、start_call 回 peer，界面显示双方真实姓名
+   │ ③ 收到 auth_ok（含 peerId）才发 join_room（服务端要求 5 秒内完成鉴权）
+   │ ④ joined 回 self、在场名单 peers[] 与 iceServers；老成员收到 peer_joined，后进者主动发 offer
    │ ⑤ 令牌过期：error{code:"invalid_token"} → 自动 refresh 并重新 auth
    ▼
 退出登录：POST /api/logout（作废刷新令牌）→ 回登录页
@@ -223,7 +225,7 @@ node e2e-test.js
 
 ## 配置
 
-`turn_config.json` 决定 `start_call` 里下发什么 `iceServers`。**用 `deploy/install.sh` 部署时不用手写**，脚本会装好 coturn 并生成它；手工部署时照 `turn_config.example.json` 抄一份。
+`turn_config.json` 决定 `joined` 里下发什么 `iceServers`。**用 `deploy/install.sh` 部署时不用手写**，脚本会装好 coturn 并生成它；手工部署时照 `turn_config.example.json` 抄一份。
 
 两种模式：
 
@@ -258,6 +260,7 @@ export AUTH_REQUIRED=true        # 默认 true；false = 退回匿名模式，�
 |---|---|---|
 | `JWT_SECRET` | 无 | **必填**（`AUTH_REQUIRED=true` 时）。HS256 密钥，≥32 字节，与 auth 服务共享 |
 | `AUTH_REQUIRED` | `true` | 是否要求 WebSocket 建连后先鉴权 |
+| `MAX_ROOM_PEERS` | `4` | 单房间在线人数上限，允许范围 `2~8`（超出范围回落默认值 4） |
 
 - HTTP/静态文件与 WebSocket 都在 **8888** 端口；直接访问 `http://<host>:8888/` 即可（局域网/本机调试用，非安全上下文，部分浏览器会禁用摄像头）。
 - 日志同时写 stdout 和 `webrtc_server.*`（100MB 滚动）。
@@ -310,7 +313,7 @@ sudo DATABASE_URL='postgres://webrtc:口令@127.0.0.1:5432/webrtc?sslmode=disabl
 systemctl status webrtc-auth webrtc-signaling --no-pager
 curl -k https://127.0.0.1/api/health          # {"db":"ok",...}
 journalctl -u webrtc-signaling -f
-node tools/e2e/e2e-fullstack.js <IP>          # 34 项接线检查
+node tools/e2e/e2e-fullstack.js <IP>          # 35 项接线检查
 ```
 
 ### 手动部署（想知道脚本内部在干什么时看）
@@ -407,14 +410,15 @@ node tools/e2e/e2e-fullstack.js <IP>          # 34 项接线检查
 
 ### 部署后验证
 
-仓库里带了三层测试，越往后越接近用户真实看到的东西（用法与坑见 `tools/e2e/README.md`）：
+仓库里带了四层端到端测试及运维演练，越往后越接近用户真实看到的东西（用法与坑见 `tools/e2e/README.md`）：
 
 | 命令 | 检查什么 | 上次实测 |
 |---|---|---|
-| `node tools/e2e/ws-smoke.js <IP> 8888` | 信令协议状态机 + TURN 凭据签发 + 聊天转发与截断 + `/stats` `/metrics` 鉴权与结构 + 限流（需与服务端相同的 `JWT_SECRET`，`STATS_TOKEN` 可选） | 36/36 |
-| `node tools/e2e/e2e-fullstack.js <IP>` | nginx 反代 + Go 认证 + PostgreSQL + wss 升级 | 34/34 |
-| `node tools/e2e/browser-e2e.js <IP>` | 真实浏览器里的 getUserMedia、SDP/ICE、远端画面、屏幕共享、质量面板、聊天、设备切换、手机布局、挂断 | 57/57（P2P） |
-| `node tools/e2e/browser-e2e.js <IP> --relay` | 同上，但强制 `iceTransportPolicy: 'relay'`，媒体必须经 TURN | 62/62 |
+| `node tools/e2e/ws-smoke.js <IP> 8888` | 信令协议状态机（含 4 人容量上限、定向转发 `to/from` 校验、扇出、`leave_room`）+ TURN 凭据签发 + 聊天截断 + `/stats` `/metrics` + 限流 | 52/52 |
+| `node tools/e2e/e2e-fullstack.js <IP>` | nginx 反代 + Go 认证 + PostgreSQL + wss 升级 + 新协议入房/定向转发 | 35/35 |
+| `node tools/e2e/browser-e2e.js <IP>` | 1:1 真实浏览器里的 getUserMedia、SDP/ICE、远端画面、屏幕共享、质量面板、聊天、设备切换、手机布局、挂断 | 57/57（P2P） |
+| `node tools/e2e/browser-e2e.js <IP> --relay` | 同上，但强制 `iceTransportPolicy: 'relay'`，媒体必须经 TURN | 62/62（Mesh 改造后复测） |
+| `node tools/e2e/mesh-e2e.js <IP>` | 3 人真实浏览器 Mesh 通话：依次入房、三方互见两路远端画面、房间聊天、第 3 人退房收格 | 24/24 |
 | `node tools/e2e/graceful-restart.js <IP> 8888` | 重启服务端时客户端收到 `server_shutdown`、按提示重连、状态归零 | 6/6 |
 | `node tools/e2e/graceful-restart.js <IP> 8888 --hard` | 用 `SIGKILL` 模拟 OOM：客户端收不到通知，靠退避在 10 秒内恢复 | 5/5 |
 | `node tools/ops/pg-outage-drill.js <IP> 8888` | 数据库停机期间通话不断、`/api/health` 报 503、恢复后写路径回归 | 9/9 |
@@ -479,6 +483,7 @@ node tools/load/loadtest.js --host <IP> --mode signaling \
 | `LOG_PAYLOAD` | 关 | 打开后把每条消息的完整 JSON 写进日志。排查协议问题时开，压测和生产保持关闭——默认只记 `type` 与长度 |
 | `STATS_TOKEN` | `install.sh` 生成 | `/stats` 的令牌；不配则只允许本机访问 |
 | `AUTH_REQUIRED` | `true` | 设为 `false` 退回匿名模式（不需要 `auth` 消息），用于回滚或本地调试 |
+| `MAX_ROOM_PEERS` | `4` | 单房间在线人数上限（范围 `2~8`） |
 
 另外两个防护是硬编码的、不需要配置：
 
@@ -514,7 +519,12 @@ STATS_TOKEN=<token> bash tools/ops/soak-sample.sh 127.0.0.1 8888 3600 30
 
 ## 信令协议
 
-WebSocket 文本帧，JSON，字段 `type` 区分。服务端对 `offer`/`answer`/`ice`/`video_mute`/`mic_mute` 只做原样转发，不解析内容；`chat` 例外——只截断超长文本后重组转发。
+WebSocket 文本帧，JSON，字段 `type` 区分。转发消息分为两类：
+
+- **定向转发**（`offer`/`answer`/`ice`）：客户端必须携带 `to`（目标 `peerId`）和 `from`（本端 `peerId`），服务端校验 `from` 与当前连接匹配后**原样转发字节**给指定对端，不广播给其他人；
+- **房间内扇出**（`chat`/`video_mute`/`mic_mute`）：服务端分发给同房间除自己以外的所有在线对端，并统一补写 `from: <发送方 peerId>`（其中 `chat` 会先按字符截断到 500 字符后重组转发）。
+
+> 原一对一版本的 `start_call` 消息已删除：现在由 `joined` 直接携带在场名单与 `iceServers`，建连方向固定为**后进者向已在场的每个对端发起 Offer**，天然避免 glare。
 
 ### 客户端 → 服务端
 
@@ -523,57 +533,64 @@ WebSocket 文本帧，JSON，字段 `type` 区分。服务端对 `offer`/`answer
 | `auth` | `{token}` | **建连后必须发的第一条消息**。5 秒内不发会被断开 |
 | `join_room` | `{roomToken}` | 用 auth 服务签发的**进房凭证**入房。信令服务只验签取 roomId，不查数据库 |
 | `list_rooms` | `{}` | 拉实时房间列表（只含当前有人的房间，用于侧栏在线人数） |
-| `offer` | `{data}` | 转发的 SDP Offer |
-| `answer` | `{data}` | 转发的 SDP Answer |
-| `ice` | `{data}` | 转发的 ICE 候选 |
-| `video_mute` | `{muted}` | 本端是否停止发送视频 |
-| `mic_mute` | `{muted, started}` | 本端麦克风：`started`=是否已获取设备，`muted`=是否停止发送 |
-| `bye` | `{}` | 请求结束通话。幂等 |
-| `chat` | `{text}` | 文字消息。服务端**只做限长 + 转发**，不存历史；超过 500 字符按字符截断（不会切坏汉字） |
+| `offer` | `{to, from, data}` | 定向转发的 SDP Offer；`from` 必须等于自己的 `peerId` |
+| `answer` | `{to, from, data}` | 定向转发的 SDP Answer；`from` 必须等于自己的 `peerId` |
+| `ice` | `{to, from, data}` | 定向转发的 ICE 候选；`from` 必须等于自己的 `peerId` |
+| `video_mute` | `{muted, screen?}` | 本端是否停止发送视频（及屏幕共享标记），服务端扇出并补 `from` |
+| `mic_mute` | `{muted, started}` | 本端麦克风：`started`=是否已获取设备，`muted`=是否停止发送，服务端扇出并补 `from` |
+| `bye` | `{}` | 请求挂断并离开房间。幂等；同房其余成员收到 `peer_left{reason:"bye"}` |
+| `leave_room` | `{}` | 离开房间（`bye` 的等价别名）。幂等；同房其余成员收到 `peer_left{reason:"left"}` |
+| `chat` | `{text}` | 文字消息。服务端**只做限长 + 扇出**，不存历史；超过 500 字符按字符截断（不会切坏汉字）并补 `from` |
 
 ### 服务端 → 客户端
 
 | type | 载荷 | 说明 |
 |---|---|---|
-| **`auth_ok`** | `{userId, username, displayName}` | 鉴权成功，之后才能 `join_room` |
-| `joined` | `{roomId, peers, inCall, self}` | 入房成功应答。**客户端只有收到它才认为真的在房间里**。`peers` 当前人数、`inCall=true` 表示房间已满（通话进行中，别把状态打回"等待对方"）、`self` 是本端身份 |
+| **`auth_ok`** | `{userId, username, displayName, peerId}` | 鉴权成功并下发本连接的唯一 `peerId`，之后才能 `join_room` |
+| `joined` | `{roomId, peers[], peerCount, maxPeers, self, inCall, iceServers?}` | 入房成功应答。**客户端只有收到它才认为真的在房间里**。`peers` 是已在场成员的名片数组（不含自己，长度 = `peerCount - 1`）、`maxPeers` 是房间容量上限（默认 4）、`inCall=true` 表示房内已有他人、`self` 是本端名片（含 `peerId`）、`iceServers` 按本端身份动态签发 |
+| `peer_joined` | `{peer}` | 有新成员加入同一房间时广播给已在场成员；老成员只据此建连接等待 Offer，不主动发初始 Offer |
+| `peer_left` | `{peer, reason}` | 房间内某成员离开时广播给其余成员；`reason` 为 `bye` / `left` / `disconnect` / `switch` |
 | `live_rooms` | `{rooms: [{roomId, peers}]}` | 对 `list_rooms` 的应答。只有实时人数，房间标题/密码在 auth 服务 |
-| `start_call` | `{initiator, peer, iceServers?}` | 房间已满，通话开始。`initiator=true` 的一方在重协商冲突中不让步（impolite）；`peer` 是对端身份 `{userId, username, displayName}` |
-| `offer` / `answer` / `ice` | 原样 | 转发自对端 |
-| `video_mute` / `mic_mute` | 原样 | 转发自对端 |
-| `chat` | `{text}` | 转发自对端的文字消息（服务端重组过包，只带 `type` 与 `text`） |
-| `bye` | `{}` | 对端挂断 / 对端断线 / 对端切换到别的房间 |
-| `bye_ack` | `{}` | 你发出的 `bye` 已受理 |
+| `offer` / `answer` / `ice` | 原样（含 `to`, `from`） | 定向转发自指定对端 |
+| `video_mute` / `mic_mute` | 原载荷 + `from` | 扇出自同房某对端，`from` 由服务端填充 |
+| `chat` | `{text, from}` | 扇出自同房某对端的文字消息（服务端重组过包，只带 `type`/`text`/`from`） |
+| `bye_ack` | `{}` | 你发出的 `bye` / `leave_room` 已受理 |
+| `server_shutdown` | `{reason, retryAfterMs}` | 服务端收到退出信号优雅下线前广播给所有在线连接 |
 | `error` | `{code, message}` | 见下表 |
 
 ### 错误码
 
 | code | 触发场景 |
 |---|---|
-| `room_full` | 房间已有 2 人 |
+| `room_full` | 房间在线人数已达上限（`MAX_ROOM_PEERS`，默认 4 人） |
 | `unauthorized` | 未鉴权就发 `join_room` / `list_rooms` |
 | `invalid_token` | `auth` 的 token 签名错误 / 已过期 / 类型不对 |
 | `invalid_room_token` | `join_room` 携带的进房凭证无效或已过期（有效期 2 分钟），客户端应重新向 auth 换取 |
 | `auth_timeout` | 建连后 5 秒内没有发送 `auth`，连接被关闭 |
 | `auth_unavailable` | 服务端未配置 `JWT_SECRET` |
+| `bad_request` | `chat` 缺少有效 `text`，或定向消息缺 `to`、`from` 与自己的 `peerId` 不一致（防冒名） |
+| `peer_not_found` | 定向转发的 `to` 对端已不在当前房间里 |
+| `rate_limited` | 单连接消息速率超过 60 条/秒（突发 120），回错后断开连接 |
 
 > 房间不存在、密码错误、房间号被占用等**属于 auth 服务的 HTTP 错误码**（`room_not_found` / `bad_password` / `too_many_attempts` / `not_owner`），不出现在 WS 协议里——因为信令服务根本不知道房间是否存在。
 
 ### 房间语义（实现为准）
 
-- 一个房间最多 2 条连接；第 3 条会被 `room_full` 拒绝。
+- 一个房间默认最多 4 条连接（可通过环境变量 `MAX_ROOM_PEERS` 设为 2~8）；超限会被 `room_full` 拒绝。
 - **房间的权威数据在 PostgreSQL**：是否存在、标题、密码、谁加入过。
   信令服务只维护"谁现在连着"，不判断房间是否存在、也不校验密码。
 - **进房流程**：客户端先 `POST /api/rooms/{id}/join`（带密码）→ auth 校验并签发 **2 分钟有效**的 `roomToken`
   → 客户端用 `join_room {roomToken}` 入房。凭证过期会收到 `invalid_room_token`，前端会自动重新换取。
-- **挂断 = 结束通话 + 离开房间**；房间本身留在数据库里，随时可以再进去。
+- **挂断 / 离开房间**（`bye` / `leave_room`）：本端拆掉与所有对端的连接并离开房间，其余成员收到 `peer_left` 后移除离开者、继续保持彼此通话；房间本身留在数据库里，随时可以再进去。
 - 内存里的房间（运行时状态）在最后一个人离开时立即回收；数据库里的房间永久保留，创建者可以解散。
-- 一条连接同一时刻只属于一个房间；换房时会自动从旧房间摘除并通知旧对端。
+- 一条连接同一时刻只属于一个房间；换房时会自动从旧房间摘除并向旧房成员广播 `peer_left{reason:"switch"}`。
 
 ## 前端行为要点
 
+- **多人 Mesh 与宫格 UI**：前端用 `Map<peerId, PeerEntry>` 管理多个 `RTCPeerConnection`，按在场人数自动切换 1:1 / 多人宫格布局；建连固定由**后进者向已在场的每个对端发起 Offer**，老成员在 `peer_joined` 中建连接但不主动发初始 Offer，从协议层面避免初始 glare。
+- **3 人起自动降分辨率**：Mesh 拓扑下每人需上行 N−1 路视频，房间达到 3 人时自动将本地摄像头采集约束降到 `640×480 @ ≤24fps`（`maybeAdjustCaptureQuality`），人数降回 2 人内可恢复。
 - **设备状态三态**（对应 `CONTEXT.md`）：未开启（无 track）、已关闭（`track.enabled=false`，设备仍占用）、开启。关闭摄像头/麦克风不释放设备，刷新页面才释放。
-- **Perfect negotiation**：`initiator` 为 impolite 方，冲突时响应方 rollback 让步。
+- **Perfect negotiation**：每条点对点连接按先后顺序确定 impolite / polite 角色，重协商冲突时响应方 rollback 让步；远端 ICE 候选若早于 remote description 到达，先暂存待定队列再统一回放。
 - **通话中开启新设备**触发一次重协商；关闭不需要。
 - **ICE 恢复**：`disconnected` 持续 5 秒、或 `failed` 时自动 `iceRestart`。
 - **屏幕共享**：与摄像头互斥（同一时刻只有一路视频源）。走 `RTCRtpSender.replaceTrack()` 换源，
@@ -598,13 +615,14 @@ WebSocket 文本帧，JSON，字段 `type` 区分。服务端对 `offer`/`answer
   进房还要再换一张 `roomToken`（由 auth 服务在校验房间与密码后签发），信令服务只验签。
 - **房间元数据已持久化**（PostgreSQL），但**实时连接仍在单进程内存里**：信令服务本身还不能水平扩容（见 `docs/ha-scaling-design.md`）。
 - **房间口令是短口令**（4~8 位）+ sha256 加盐，抗离线爆破能力有限；它的定位是"防误入"，账号密码才用 bcrypt。
-- **TURN 凭据是临时签发的**（coturn `use-auth-secret` + REST API）：`start_call` 里下发的是
+- **TURN 凭据是临时签发的**（coturn `use-auth-secret` + REST API）：`joined` 里下发的是
   `username="<过期时间戳>:<userId>"` + `credential=base64(HMAC-SHA1(secret, username))`，TTL 默认 7200 秒。
   凭据被抄走也只能用到过期为止，服务器上不需要任何用户表。**静态凭据模式仍然保留**（`secret` 留空），仅供内网调试。
 - **TURN 已实测中继**：`tools/e2e/browser-e2e.js <IP> --relay` 强制 `iceTransportPolicy: 'relay'`，
-  两端 `candidate-pair` 的本地候选都是 `relay` 且画面正常，62 项全过。**跨公网/跨 NAT 前仍要确认**：
+  两端 `candidate-pair` 的本地候选都是 `relay` 且画面正常，Mesh 改造后复测仍为 62/62 全过。**跨公网/跨 NAT 前仍要确认**：
   云主机在 NAT 后面必须给 `install.sh` 传 `TURN_PUBLIC_IP`（否则浏览器拿到内网中继地址），
   且安全组要放行 3478 与 49160-49200/udp。
+- **多人通话采用 Mesh 拓扑**（默认上限 4 人，3 人起自动降到 480p）：每人上行 N−1 路媒体，弱网或超过 4 人时带宽和 CPU 会明显吃紧；更大规模需要 SFU（架构设计见 `docs/multiparty-sfu-design.md`，目前未实现代码）。
 - **移动端只在 390×844 的浏览器模拟下验证过**（`Emulation.setDeviceMetricsOverride`），没有真机测试：
   iOS Safari 的自动播放策略、`getUserMedia` 权限弹窗、竖屏旋转都与桌面不同，真机上还要再验一遍。
 - **文字聊天不落库**：只存在于这一通电话的两端内存里，挂断即消失，也不支持离线消息。
@@ -614,15 +632,14 @@ WebSocket 文本帧，JSON，字段 `type` 区分。服务端对 `offer`/`answer
   万房间规模下 `list_rooms` 会成为新的扫描点；`setThreadNum(4)` 在 2 vCPU 机器上也没复测过。
 - **单实例部署，没有主备**：这台机器挂掉就整体不可用。数据库/进程级故障的爆炸半径已演练并且很小
   （见 `docs/ops-drills.md`），但"机器没了"只能靠重新部署 + 恢复备份，RTO 在分钟级。
-- **1 小时长稳还没跑**：目前只有分钟级的压测数据（2000 连接 / 30~60 秒），慢泄漏（每小时几 MB）这类问题
-  还没被证明不存在；长稳的判据与脚本已就绪（`tools/ops/soak-sample.sh`），等一个干净时间窗执行。
+- **1 小时长稳还没跑**：已完成 15 分钟长稳基线（200 连接 / 100 房间，稳态 RSS +0.11 MB、fd 零增长、转发 P95 0.1 ms、零错误，见 `docs/soak-report.md`）；1 小时完整版（含多人房间）的判据与脚本已就绪（`tools/ops/soak-sample.sh`），等一个干净时间窗执行。
 - **Prometheus 只在虚机本机可访问**（`127.0.0.1:9090`），没有 Grafana 大屏、没有告警推送：
   现在看监控要么 ssh 端口转发，要么 `curl` 它的 HTTP API。
 
 ## 安全注意事项
 
 - `turn_config.json` 中的 TURN 口令会下发给每个客户端，等同于公开信息。**历史上它曾以明文提交进 git**，如果你是从旧提交继承的仓库，请务必在服务器上更换口令，并考虑用 `git filter-repo` / BFG 清理历史。
-- `server.cpp` 会把 `turn_config.json` 里的 `iceServers` 原样塞进 `start_call`，所以该文件不要放任何除 ICE 配置之外的敏感内容。
+- `server.cpp` 会把 `turn_config.json` 里的 `iceServers` 注入 `joined`，所以该文件不要放任何除 ICE 配置之外的敏感内容。
 - `nginx.conf` 用的是自签证书（带 IP SAN）。公网使用请换成正式证书，否则浏览器会拦截。
 
 ## 排障
@@ -632,7 +649,7 @@ WebSocket 文本帧，JSON，字段 `type` 区分。服务端对 `offer`/`answer
 | 页面能打开，状态栏「WebSocket 连接失败」 | 8888 是否在跑；nginx `/ws` 反代是否配好；有没有 HTTPS 混合内容拦截 |
 | 点击开启摄像头无反应/提示未授权 | 必须是 HTTPS 或 `localhost`（安全上下文），否则 `navigator.mediaDevices` 不存在 |
 | 「房间已满」但房间里没人 | 对端断网留下的半开连接。服务端每 30 秒 ping，连续两次无 pong（最多 60 秒）会自动回收；稍等重试 |
-| 通话建立后很快卡住 | ICE 没打通。查 TURN 是否可达、3478 与 49160-49200 是否放行、`start_call` 日志里有没有注入 ICE 配置 |
+| 通话建立后很快卡住 | ICE 没打通。查 TURN 是否可达、3478 与 49160-49200 是否放行、`joined` 日志里有没有注入 ICE 配置 |
 | 内网通话正常，跨网段就卡住 | 先跑 `node tools/e2e/browser-e2e.js <IP> --relay`：它强制走中继，能立刻区分「TURN 没部署」还是「TURN 部署了但网络不通」 |
 | `install.sh` 装 coturn 报 dpkg 锁 | `unattended-upgrades` 正在跑（可能卡很久）。`sudo systemctl stop unattended-upgrades` 后重跑；脚本本身会重试 5 次、失败则跳过 TURN 继续装其余部分 |
 | 看不到对方画面、状态一直是「通话中」 | 看服务端日志有没有 `转发 offer/answer/ice`；对端是否只开了麦克风没开摄像头 |

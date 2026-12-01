@@ -1,13 +1,14 @@
 # e2e 测试
 
-三层测试，从「协议」到「接线」到「真实浏览器」，越往后越接近用户看到的东西：
+四层测试，从「协议」到「接线」到「1:1 / 3 人 Mesh 真实浏览器」，越往后越接近用户看到的东西：
 
 | 脚本 | 验证什么 | 依赖 | 需要浏览器 |
 | --- | --- | --- | --- |
-| `ws-smoke.js` | C++ 信令服务的协议状态机：鉴权超时、凭证类型隔离、座位分配、offer/answer/bye 转发、空房间回收、TURN 临时凭据签发、聊天转发与截断、`/stats`、限流 | 只需能连到信令端口 | 否 |
-| `e2e-fullstack.js` | 整条链路的接线：nginx 反代、Go 认证服务 + PostgreSQL、wss 升级、建房/密码/解散 | 已按 `deploy/install.sh` 部署 | 否 |
-| `browser-e2e.js` | 浏览器里真的能打通：getUserMedia、SDP/ICE 协商、远端画面渲染、自动播放兜底、屏幕共享（替换视频源不重协商）、通话质量面板、文字聊天（含 XSS 转义）、设备热切换、手机布局、挂断；加 `--relay` 还能验证 TURN 中继 | 两个 Chromium 内核浏览器 + 完整部署 | 是 |
-| `graceful-restart.js` | 服务端优雅下线：重启时客户端收到 `server_shutdown`（而不是被无声掐断）、按 `retryAfterMs` 重连、重启后房间与计数归零；加 `--hard` 改成 `SIGKILL`（模拟 OOM），断言客户端**收不到**通知、靠退避 10 秒内自愈 | 能 ssh 到服务器并 `systemctl restart` / `systemctl kill` | 否 |
+| `ws-smoke.js` | C++ 信令服务的协议状态机：鉴权超时、凭证类型隔离、4 人容量上限、`joined` 名单与 ICE 签发、定向转发（`to/from` 防冒名）、扇出、`bye`/`leave_room`、空房间回收、聊天截断、`/stats` `/metrics`、限流（52 项） | 只需能连到信令端口 | 否 |
+| `e2e-fullstack.js` | 整条链路的接线：nginx 反代、Go 认证服务 + PostgreSQL、wss 升级、建房/密码/解散、新协议定向转发（35 项） | 已按 `deploy/install.sh` 部署 | 否 |
+| `browser-e2e.js` | 1:1 浏览器里真的能打通：getUserMedia、SDP/ICE 协商、远端画面渲染、自动播放兜底、屏幕共享（替换视频源不重协商）、通话质量面板、文字聊天（含 XSS 转义）、设备热切换、手机布局、挂断（57 项）；加 `--relay` 验证 TURN 中继（62 项） | 两个 Chromium 内核浏览器 + 完整部署 | 是 |
+| `mesh-e2e.js` | 3 人 Mesh 浏览器端到端：A 建加密房 → B/C 依次输密码进房 → 三方各自建立 2 条 RTCPeerConnection 并看到两路远端画面 → 房间聊天 → C 退房后 A/B 宫格收掉（24 项） | 三个 Chromium 内核浏览器 + 完整部署 | 是 |
+| `graceful-restart.js` | 服务端优雅下线：重启时客户端收到 `server_shutdown`（而不是被无声掐断）、按 `retryAfterMs` 重连、重启后房间与计数归零（6 项）；加 `--hard` 改成 `SIGKILL`（模拟 OOM），断言客户端**收不到**通知、靠退避 10 秒内自愈（5 项） | 能 ssh 到服务器并 `systemctl restart` / `systemctl kill` | 否 |
 
 > 故障演练类脚本里，备份恢复与数据库停机在 `tools/ops/`（`restore-drill.sh`、`pg-outage-drill.js`），
 > 它们要能操作 PostgreSQL；长稳采样器 `tools/ops/soak-sample.sh` 也在那里。
@@ -40,6 +41,9 @@ node tools/e2e/browser-e2e.js 192.168.220.128
 
 # 4) 强制走 TURN 中继（验证 coturn 真的在转发媒体）
 node tools/e2e/browser-e2e.js 192.168.220.128 --relay
+
+# 4b) 3 人 Mesh 真实浏览器通话（启动 3 个 headless Edge）
+node tools/e2e/mesh-e2e.js 192.168.220.128
 
 # 5) 优雅下线：重启服务端，看客户端有没有被"好好送走"
 SSH_KEY=~/.ssh/vmkey SSH_USER=andres SSH_HOST=192.168.220.128 SSH_PASSWORD='***' \
@@ -126,4 +130,4 @@ headless 里没有屏幕选择器，`getDisplayMedia()` 会直接 reject。脚�
 - **跑完要杀浏览器**：headless 浏览器不随 node 退出，残留进程占着调试端口，下次会接到上一轮的旧页面。
 - **`--relay` 失败先看 TURN 本身**：先用 `turnutils_uclient -u "<过期时间戳>:<id>" -W <secret> -p 3478 -e <ip> -r 3480 <ip>`
   打一发（`-W` 让它自己算 REST 凭据；注意 `-r` 才是 peer 端口，`-g` 是 DONT_FRAGMENT 标志）。
-  通了说明 coturn 没问题，问题在 `start_call` 下发的 `iceServers` 或防火墙。
+  通了说明 coturn 没问题，问题在 `joined` 下发的 `iceServers` 或防火墙。

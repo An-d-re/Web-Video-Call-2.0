@@ -3,9 +3,9 @@
 | 项 | 内容 |
 |---|---|
 | 文档定位 | **主文档**（产品方案 + 系统架构 + 技术栈 + 排期）。详细技术取舍见文末附录 |
-| 当前版本 | v1.0 已可用（一对一通话；内网全链路 + TURN 中继均验证通过） |
-| 规划版本 | v2.0 多人通话 · v2.5 规模化与高可用 · v3.0 直播分层 |
-| 更新日期 | 2025-XX-XX |
+| 当前版本 | v1.5 已可用（一对一 + 3~4 人 Mesh 多人通话；内网全链路、TURN 中继、15 分钟长稳均验证通过） |
+| 规划版本 | v2.0 大规模多人 SFU · v2.5 规模化与高可用 · v3.0 直播分层 |
+| 更新日期 | 2026-12-01 |
 
 ---
 
@@ -17,15 +17,15 @@ P2P 打不通时由自建 TURN 服务器中继。支持一对一到多人、从�
 **为什么做**：现有开源方案（Jitsi、LiveKit）把信令与调度全部内置，用起来学不到东西；
 从零实现信令、ICE 协商、房间状态机、故障恢复与集群调度，才能真正掌握实时通信的完整链路。
 
-**当前状态**：v1.0 已在一台 Ubuntu 24.04 虚拟机上完成**全链路部署并逐层验证**——nginx（HTTPS/WSS）+ Go 认证服务（PostgreSQL）
-+ 自研 C++ 信令，含 perfect negotiation、ICE 自动恢复、断线重连、半开连接回收。
-七层验证全绿：信令协议 36/36、全栈接线 34/34、真实浏览器通话 57/57（强制中继 62/62）、优雅下线 6/6、
-强杀恢复 5/5、数据库停机 9/9、备份恢复四表行数一致。
+**当前状态**：当前版本已在一台 Ubuntu 24.04 虚拟机上完成**全链路部署并逐层验证**——nginx（HTTPS/WSS）+ Go 认证服务（PostgreSQL）
++ 自研 C++ 信令，支持 **1:1 及 3~4 人 Mesh 多人通话**（定向转发 + 房间扇出 + 3 人起自动降 480p）、perfect negotiation、ICE 自动恢复、断线重连、半开连接回收。
+八层验证全绿：信令协议 **52/52**、全栈接线 **35/35**、1:1 真实浏览器通话 **57/57**（强制 TURN 中继 **62/62**）、**3 人 Mesh 浏览器通话 24/24**、优雅下线 **6/6**、
+强杀恢复 **5/5**、数据库停机 **9/9**、备份恢复四表行数一致。
 TURN 由 `deploy/install.sh` 随部署一起装好（coturn，`use-auth-secret` + 每次通话现签临时凭据），
-并已用 `browser-e2e --relay` 证明媒体确实经中继转发。
+并已在 Mesh 改造后重跑 `browser-e2e --relay`（62/62）证明媒体确实经中继转发。
 信令内置只读 `/stats`（JSON）与 `/metrics`（Prometheus），Prometheus 自动抓取；压测基线已测出：**2000 连接 / 1000 房间下转发 P95 0.1 ms、CPU 7%**
-（优化前是 0.5 ms / 15%；前后对比与完整数据见 `docs/loadtest-report.md`）。
-运维侧有 15 类故障的判断/处置手册（`docs/runbook.md`）与四次演练记录（`docs/ops-drills.md`）。
+（优化前是 0.5 ms / 15%；前后对比与完整数据见 `docs/loadtest-report.md`）；**15 分钟长稳基线已通过**（200 连接 / 100 房间，稳态 RSS +0.11 MB、fd 零增长、转发 P95 0.1 ms、零错误，见 `docs/soak-report.md`）。
+运维侧有 15 类故障的判断/处置手册（`docs/runbook.md`）与演练记录（`docs/ops-drills.md`）。
 
 
 **下一阶段目标**：把一对一扩展为"多人自由开关视频"的房间，并让系统具备**可测量**的
@@ -59,7 +59,8 @@ TURN 由 `deploy/install.sh` 随部署一起装好（coturn，`use-auth-secret` 
 | 场景 | 人数 | 形态 | 版本 |
 |---|---|---|---|
 | 一对一视频通话 | 2 | P2P 直连，零服务器媒体成本 | **v1.0 已实现** |
-| 小组会议 | 3~9 | SFU 转发，人人可开视频 | v2.0 |
+| 迷你多人房间 | 3~4 | Mesh 全互联（3 人起自动降 480p），零媒体服务器 | **v1.5 已实现** |
+| 小组会议 | 5~9 | SFU 转发，人人可开视频 | v2.0（仅设计） |
 | 中型会议 | 10~50 | SFU + 可见性订阅 + last-N 控制扇出 | v2.0 |
 | 大会 / 公开课 | 50~500 | 角色化，少数人推流，观众默认只订音频 | v2.5 |
 | 直播 + 连麦 | 1k+ | WebRTC 做低延迟层，海量观众走 CDN | v3.0 |
@@ -92,8 +93,8 @@ TURN 由 `deploy/install.sh` 随部署一起装好（coturn，`use-auth-secret` 
                   │  signaling  server.cpp         │
                   │  C++17 / muduo  · 端口 8888     │
                   │  ────────────────────────────  │
-                  │  · 房间表（内存，最多 2 人）    │
-                  │  · 信令转发（SDP / ICE / 状态）  │
+                  │  · 房间表（内存，默认最多 4 人）│
+                  │  · 定向转发(SDP/ICE)+扇出(状态) │
                   │  · 心跳存活 + 半开连接回收       │
                   │  · ICE 配置下发（读 turn_config）│
                   └────────────────────────────────┘
@@ -145,28 +146,26 @@ TURN 由 `deploy/install.sh` 随部署一起装好（coturn，`use-auth-secret` 
    产生"房间 → SFU"的调度问题。
 3. **两个平面独立扩容**：信令按连接数扩，SFU 按 CPU + 出口带宽扩。
 
-### 3.3 关键流程（v1.0 已实现）
+### 3.3 关键流程（已实现，支持 2~4 人 Mesh）
 
 ```
-A                            signaling                        B
-│  join_room{roomId}            │                             │
+A                            signaling                        B（后进者）
+│  join_room{roomToken}         │                             │
 ├──────────────────────────────▶│                             │
-│◀───────── joined{roomId,peers}│                             │
-│                               │◀──── join_room{roomId} ─────┤
-│                               ├──── joined ────────────────▶│
-│◀──── start_call{initiator:1,  │                             │
-│        iceServers[]} ─────────┼──── start_call{initiator:0, │
-│                               │       iceServers[]} ───────▶│
+│◀─ joined{peers:[],iceServers}─┤                             │
+│                               │◀─── join_room{roomToken} ───┤
+│◀─── peer_joined{peer:B} ──────┼─ joined{peers:[A],          │
+│     (老成员等待收 Offer)      │        iceServers} ────────▶│
 │                               │                             │
-│──── offer ───────────────────▶├──── offer ─────────────────▶│
-│◀─── answer ───────────────────┤◀─── answer ─────────────────│
-│──── ice ⇄ ────────────────────┤──── ice ⇄ ──────────────────│
+│◀─── offer{from:B,to:A} ───────┼◀─── offer{from:B,to:A} ─────┤
+│──── answer{from:A,to:B} ─────▶├──── answer{from:A,to:B} ───▶│
+│──── ice{from,to} ⇄ ───────────┤──── ice{from,to} ⇄ ─────────│
 │                               │                             │
-│◀══════════ 媒体：P2P 直连 或 TURN 中继（不经过信令） ═══════▶│
+│◀══════════ 媒体：P2P Mesh 直连 或 TURN 中继（不经过信令） ══▶│
 │                               │                             │
-│──── bye ─────────────────────▶├──── bye ───────────────────▶│
+│──── bye / leave_room ────────▶├──── peer_left{peer:A} ─────▶│
 │◀─── bye_ack ──────────────────│                             │
-│  （挂断 = 结束通话 + 离开房间；房间本身持久保留，可再次进入）  │
+│  （第 3/4 人进入时按相同规则向已在场的每个人发 Offer；房间持久保留） │
 ```
 
 ---
@@ -185,7 +184,7 @@ A                            signaling                        B
 | A4 | 重复入房幂等 | ✅ | 同一连接重复 join 同一房间不产生重复成员，且 `joined.inCall` 如实告知"通话进行中" |
 | A5 | 挂断并离开房间 | ✅ | `bye` = 结束通话 + 离开房间；房间持久保留，可从"我的房间"再次进入 |
 | A6 | 一连接一房间 | ✅ | 换房时自动从旧房间摘除并通知旧对端 |
-| A7 | 信令转发 | ✅ | offer / answer / ice 原样转发，服务端不解析媒体内容 |
+| A7 | 定向转发与房间扇出 | ✅ | `offer`/`answer`/`ice` 凭 `to`/`from`（`peerId`）校验后定向原样转发；`chat`/`video_mute`/`mic_mute` 房内扇出并由服务端补 `from` |
 | A8 | 心跳与半开连接回收 | ✅ | 30s ping，连续两次无 pong 判定失联并回收（≤60s） |
 | A9 | **房间持久化** | ✅ | 房间标题/密码/创建者/加入记录存 PostgreSQL；重启不丢 |
 | A10 | **房间列表** | ✅ | 侧栏两个 Tab：活跃房间（实时在线人数）、我的房间（加入记录） |
@@ -200,7 +199,7 @@ A                            signaling                        B
 | B2 | 重协商 | ✅ | 通话中开启新设备触发一次重协商；关闭不需要 |
 | B3 | ICE 候选交换 | ✅ | 双向 trickle ICE |
 | B4 | ICE 自动恢复 | ✅ | `disconnected` 持续 5s / `failed` 时自动 iceRestart |
-| B5 | ICE 配置动态下发 | ✅ | 服务端读 `turn_config.json` 注入 `start_call`，前端无需硬编码 |
+| B5 | ICE 配置动态下发 | ✅ | 服务端读 `turn_config.json` 注入 `joined`，按用户身份签发临时凭据，前端无需硬编码 |
 | B6 | TURN 中继 | ✅ | coturn 自建，UDP + TCP 双传输；`--relay` 强制中继通过 |
 | B7 | TURN 临时凭据 | ✅ | coturn `use-auth-secret` + REST API：`username="<exp>:<userId>"`、`credential=HMAC-SHA1(secret, username)`，每次通话现签、TTL 可配 |
 | B8 | 屏幕共享 | ✅ | `getDisplayMedia` + `RTCRtpSender.replaceTrack()` 换源，**不重新协商**、画面不断；与摄像头互斥；`track.onended` 处理浏览器自带「停止共享」；状态经 `video_mute.screen` 同步给对端 |
@@ -229,12 +228,13 @@ A                            signaling                        B
 | D3 | 关页面主动断开 | ✅ | `pagehide` 时主动关闭，对端立刻收到 `bye` 而非等 TCP 超时 |
 | D4 | 挂断幂等 | ✅ | `bye` / `bye_ack`，重复挂断不会破坏房间状态 |
 
-### 4.5 多人通话（v2.0 🔨）
+### 4.5 多人通话（v1.5 Mesh ✅ / v2.0 SFU 🔨）
 
 | 编号 | 功能 | 状态 | 优先级 | 说明 |
 |---|---|---|---|---|
-| F1 | 房间花名册 | 🔨 | P0 | `peer_joined` / `peer_left` 增量事件，显示在线成员 |
-| F2 | 多人视频宫格 UI | 🔨 | P0 | 宫格 / 主讲+缩略条 / 侧边栏多种布局 |
+| F0 | 3~4 人 Mesh 多对端通话 | ✅ | P0 | `MAX_ROOM_PEERS` 默认 4（可配 2~8）；`Map<peerId, PeerEntry>` 多连接管理、后进者向在场成员发 Offer 防 glare、3 人起自动降 480p（`mesh-e2e.js` 24/24） |
+| F1 | 房间花名册 | ✅ | P0 | `joined.peers[]` 全量名单 + `peer_joined` / `peer_left{reason}` 增量事件，展示在线成员与离开原因 |
+| F2 | 多人视频宫格 UI | 🟡 基础版已做 | P0 | 已实现 1:1 / 3~4 人自适应宫格布局与离场自动收格；主讲+缩略条、大房侧边栏留到 SFU 阶段 |
 | F3 | 渲染虚拟化 | 🔨 | P0 | 约 12 个 `<video>` 元素循环复用，不可见即取消订阅（否则浏览器会崩） |
 | F4 | SFU 媒体转发 | 🔨 | P0 | 每人 1 路上行，客户端只与 SFU 建一条连接 |
 | F5 | 自由开关视频 | 🔨 | P0 | 关闭 = 服务端 `producer.pause()`，**真正停止转发以省带宽** |
@@ -348,7 +348,7 @@ A                            signaling                        B
 | 指标 | 目标 | 测量方式 |
 |---|---|---|
 | 通话建立成功率 | ≥ 98% | 端到端自动化（Puppeteer）批量建通话 |
-| 首帧时间（TTFF） | p95 < 2 s | 从 `start_call` 到远端画面出现 |
+| 首帧时间（TTFF） | p95 < 2 s | 从 `joined` / `peer_joined` 到远端画面出现 |
 | 信令入房延迟 | p99 < 50 ms | 从 `join_room` 到 `joined` |
 | 信令转发延迟 | p99 < 20 ms（同机房） | offer/answer/ice 往返 |
 | 单节点空闲连接 | ≥ 50,000 | k6 压测，观察 RSS 与 fd |
@@ -407,26 +407,28 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 |---|---|
 | C++ 信令编译 | `-Wall` 下 **0 告警**；`server` 153 KB、`jwt_selftest` 38 KB |
 | JWT 跨语言一致性 | `./jwt_selftest tests/jwt_vectors.json` **11/11**（C++ 验 Go 签的令牌） |
-| 信令协议状态机 | `tools/e2e/ws-smoke.js` **36/36**（鉴权超时、凭证类型隔离、座位上限、转发、`bye` 释放座位、TURN 临时凭据按用户签发、`/stats` 与 `/metrics` 鉴权及结构、单连接限流、聊天转发与按字符截断） |
-| 全栈接线 | `tools/e2e/e2e-fullstack.js` **34/34**（nginx 反代 + Go + PostgreSQL + wss 升级 + 建房/密码/解散） |
-| 真实浏览器通话 | `tools/e2e/browser-e2e.js` **57/57**（Edge 157 + 假摄像头：ICE connected、双向画面、屏幕共享切换、质量面板、聊天收发与 XSS 转义、设备热切换不重协商、390×844 手机布局、挂断 bye 走通） |
-| TURN 中继 | `browser-e2e.js --relay` **62/62**：强制 `iceTransportPolicy: 'relay'`，两端选中的 `candidate-pair` 都是 `relay` 候选，画面与声音正常；错误凭据 `Cannot complete Allocation` 被拒 |
-| 优雅下线 | `tools/e2e/graceful-restart.js` **6/6**：`systemctl restart` 时在线客户端收到 `server_shutdown`（带 `retryAfterMs`），按提示重连成功，重启后房间与计数归零 |
+| 信令协议状态机 | `tools/e2e/ws-smoke.js` **52/52**（鉴权超时、凭证类型隔离、4 人容量上限、`joined` 名单与 ICE 签发、定向转发 `to/from` 防冒名、扇出、`bye`/`leave_room` 释放座位、TURN 临时凭据、`/stats` 与 `/metrics`、限流、聊天截断） |
+| 全栈接线 | `tools/e2e/e2e-fullstack.js` **35/35**（nginx 反代 + Go + PostgreSQL + wss 升级 + 建房/密码/解散 + 新协议入房/定向转发） |
+| 1:1 真实浏览器通话 | `tools/e2e/browser-e2e.js` **57/57**（Edge + 假摄像头：ICE connected、双向画面、屏幕共享切换、质量面板、聊天收发与 XSS 转义、设备热切换不重协商、390×844 手机布局、挂断走通） |
+| 3 人 Mesh 真实浏览器通话 | `tools/e2e/mesh-e2e.js` **24/24**（3 个独立 Edge 实例依次进加密房、三方各建 2 条连接互见两路画面、房间聊天、第 3 人离开后宫格自动收掉） |
+| TURN 中继 | `browser-e2e.js --relay` **62/62**（Mesh 改造后复测通过）：强制 `iceTransportPolicy: 'relay'`，两端选中的 `candidate-pair` 都是 `relay` 候选，画面与声音正常 |
+| 优雅下线 | `tools/e2e/graceful-restart.js` **6/6**（Mesh 改造后复测通过）：`systemctl restart` 时在线客户端收到 `server_shutdown`（带 `retryAfterMs`），按提示重连成功，重启后房间与计数归零 |
 | 进程被强杀 | `graceful-restart.js --hard` **5/5**：`SIGKILL` 模拟 OOM，客户端收不到任何通知，靠指数退避 **2.1 秒**重连成功，重启后房间归零 |
-| 数据库停机 | `tools/ops/pg-outage-drill.js` **9/9**：停 PG 期间通话不断、信令照常转发、`/api/health` 返回 503 `db=down`、登录 5xx 不假装成功；恢复后写路径回归、原连接全程没掉线 |
+| 数据库停机 | `tools/ops/pg-outage-drill.js` **9/9**（Mesh 改造后复测通过）：停 PG 期间通话不断、定向信令照常转发、`/api/health` 返回 503 `db=down`、登录 5xx 不假装成功；恢复后写路径回归、原连接全程没掉线 |
 | 备份可用性 | `tools/ops/restore-drill.sh` 通过：最新 dump 恢复到临时库，`users/rooms/room_members/auth_tokens` 四表行数完全一致（83/35/69/170） |
 | 监控 | `/metrics` 通过 `promtool check metrics`；Prometheus 两个 target `up`，`webrtc_connections` 可查询；监听地址收回 `127.0.0.1:9090` |
 | 媒体路径 | 同网段 P2P 直连（`host` 候选即打通）；跨网段走 coturn（`use-auth-secret` + 每次通话现签凭据，TTL 7200 秒） |
 | 压测基线（优化前） | 2000 连接 / 1000 房间：服务端转发 P95 **0.5 ms**、入房 P95 **1 ms**、CPU **15%**、RSS 32 MB、fd 2022（=连接数+22，无泄漏）；同参数两轮 P50/P95/P99 完全一致 |
 | 压测基线（优化后） | 同参数重跑：转发 P95 **0.1 ms（−80%）**、P99 **0.25 ms（−90%）**、MAX 17 ms→4.5 ms、CPU 7%、RSS 32 MB、错误 0。详见 `docs/loadtest-report.md` 6.5 节 |
+| 15 分钟长稳基线 | 100 房间 / 200 连接、稳态 14 分钟：RSS **+0.11 MB**、fd **零增长**（224→224，结束归还至 24）、转发 P95 全程 **0.1 ms**、错误 0。详见 `docs/soak-report.md` |
 
 
-**仍缺（M1 补）**：
+**仍缺（后续补）**：
 
 | 项 | 现状 |
 |---|---|
 | 并发上限 | 已测到 2000 连接（客户端单进程先成为瓶颈）；多进程压测客户端后可继续上探，单机安全区按 2000~4000 连接规划 |
-| 长稳 | **还没跑 1 小时**（只有 30~60 秒的压测窗口），慢泄漏未被证明不存在；判据与采样脚本已就绪（`tools/ops/soak-sample.sh`） |
+| 长稳 | **15 分钟基线已通过**（`docs/soak-report.md`），**1 小时完整版**（含多人房间）待挑时间窗执行；判据与采样脚本已升级为稳态窗口口径（`tools/ops/soak-sample.sh`） |
 | 可观测性 | 已有 `/metrics`（Prometheus 文本，按规范的 `_seconds`/`_bytes` 基本单位）+ `/stats`（JSON），Prometheus 每 15 秒抓取、保留 7 天、只听 loopback；**仍缺** Grafana 大屏、告警推送、日志集中 |
 | 故障恢复 | 已有三次演练（备份恢复、`SIGKILL`、数据库停机），爆炸半径已量化；**仍缺**机器级故障（整机宕机）与多实例切换——单实例部署，机器没了就是全挂 |
 | 已知性能隐患 | **7 个全局 map + 7 把互斥锁**（clients / auth / rooms / bye / frame_buffers / raw_buffer / heartbeat，其中身份表已分 16 片）；房间查找已改为 `conn → roomId` 索引（转发 P99 2.5 ms→0.25 ms）；`conn->send()` 已有 256 KiB 背压判定与 60 条/秒限流，但**慢客户端还没实测触发过**；payload 日志已默认关闭（`LOG_PAYLOAD=1` 打开） |
@@ -439,9 +441,9 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 | 阶段 | 内容 | 工作量 | 交付物（可写进简历/汇报） |
 |---|---|---|---|
 | **M0 收尾 v1.0** ✅ | 提交代码 + 打 tag；TURN 临时凭据已实现并实测；补 v1 的压测基线 | 1~2 天 | 可演示的一对一通话 + 基线数据（**代码/部署/七层验证/压测基线全部完成**） |
-| **M1 单机健壮性** ✅ | `/metrics` + Prometheus；SIGTERM 优雅下线；背压水位线；限流；`conn→roomId` 索引；身份表 16 分片；每日备份 + 演练 | **2~4 天** | "接入 Prometheus 监控；给房间加索引后转发 p99 2.5 ms→0.25 ms；`kill -9` 后客户端 2.1 秒自愈"（**全部完成，1 小时长稳待跑**） |
-
-| **M2 多人通话** | 花名册 + 宫格 UI + 渲染虚拟化；接入 mediasoup；自由开关视频（producer pause）；可见性订阅 + Simulcast | 3~5 周 | "扩展为多人 SFU 架构，100 人房间出口带宽从最坏 __ Gbps 降至 __ Mbps" |
+| **M1 单机健壮性** ✅ | `/metrics` + Prometheus；SIGTERM 优雅下线；背压水位线；限流；`conn→roomId` 索引；身份表 16 分片；每日备份 + 演练；15 分钟长稳基线 | **2~4 天** | "接入 Prometheus 监控；给房间加索引后转发 p99 2.5 ms→0.25 ms；`kill -9` 后客户端 2.1 秒自愈；15 分钟长稳稳态 RSS +0.11 MB、fd 零增长"（**全部完成，1 小时完整长稳待跑**） |
+| **M1.5 迷你多人 Mesh** ✅ | 房间容量扩至 4 人；`peerId` + 定向转发 + 扇出；多对端 Map + 宫格 UI；后进者发起协商；3 人降 480p；`mesh-e2e` 24/24 | **2 天** | "零媒体服务器实现 3~4 人 Mesh 多人通话，定向/扇出双通道信令，4 层端到端 + 运维演练全绿（52/35/57/62/24/6/9）" |
+| **M2 多人 SFU（设计阶段）** | 渲染虚拟化；接入 mediasoup；自由开关视频（producer pause）；可见性订阅 + Simulcast | 3~5 周 | 详细架构见 `docs/multiparty-sfu-design.md`（课程演示版暂不做 SFU 实现） |
 | **M3 规模化与高可用** ⭐ | 信令无状态化 + Redis；房间→SFU 调度器；水位线准入；token 鉴权；座位接管；SFU 故障重分配；故障演练 | 3~4 周 | **核心产出**："N 节点集群，kill -9 后 __ 个房间 __ 秒内恢复，成功率 __%" |
 | **M4 直播分层** | 角色与发布权限；默认不订视频；RTMP/HLS → CDN；LL-HLS 播放 | 2~3 周 | "WebRTC 低延迟层 + CDN 大规模层，支持 __ 人观看" |
 | **M5 可选** | SFrame E2EE；跨区级联 SFU；录制 | 数周 | 加分项 |
@@ -494,6 +496,7 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 | `docs/ha-scaling-design.md` | **详细设计**：分布式化、Pub/Sub 路由、座位接管、优雅下线、背压、容量模型、压测与故障演练四张表 |
 | `docs/multiparty-sfu-design.md` | **详细设计**：Mesh→SFU 论证、扇出控制、房间调度器、直播分层、渲染虚拟化、E2EE 信任边界 |
 | `docs/loadtest-report.md` | **压测报告**：零基础（看哪些参数、用什么工具）+ 四组场景数据 + 三个发现 + 容量推算 + 手把手复现 |
+| `docs/soak-report.md` | **长稳基线报告**：15 分钟长稳实测（200 连接稳态 RSS +0.11 MB、fd 零增长）与稳态窗口判据 |
 | `docs/runbook.md` | **运维手册**：系统全貌、日常操作、15 类故障判断与处置、发布回滚、证书、容量 |
 | `docs/ops-drills.md` | **演练记录**：备份恢复、优雅下线、`SIGKILL`、数据库停机四次演练的实测数据与结论 |
 | `docs/project-report.md` | 本文档（主文档） |
@@ -502,7 +505,7 @@ SFU 转发单路 720p  ≈ 1.5~2.5 Mbps、500~1000 pps、单核 2%~5%
 
 | 术语 | 含义 |
 |---|---|
-| 房间（Room） | 最多 2 人（v1.0）/ N 人（v2.0）的对等通话空间 |
+| 房间（Room） | 默认最多 4 人 Mesh（v1.5，可配 2~8）/ N 人 SFU（v2.0）的对等通话空间 |
 | 发起方 / 响应方 | 重协商冲突时的 impolite / polite 角色 |
 | SFU | Selective Forwarding Unit，只转发不混流的媒体服务器 |
 | Mesh | 全互联拓扑，上行随人数线性增长，房间总流量 O(N²) |

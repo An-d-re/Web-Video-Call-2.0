@@ -10,10 +10,11 @@
 | # | 演练 | 脚本 | 结果 | 日期 |
 | --- | --- | --- | --- | --- |
 | 1 | 备份 → 恢复到临时库 | `tools/ops/restore-drill.sh` | ✅ 4 张表行数全部一致 | 2026-11-22 |
-| 2 | 优雅下线（SIGTERM） | `tools/e2e/graceful-restart.js` | ✅ 6/6 | 2026-11-22 |
+| 2 | 优雅下线（SIGTERM） | `tools/e2e/graceful-restart.js` | ✅ 6/6（Mesh 改造后复测通过） | 2026-12-01 |
 | 3 | 进程被强杀（SIGKILL / OOM） | `tools/e2e/graceful-restart.js --hard` | ✅ 5/5 | 2026-11-22 |
-| 4 | 数据库停机 | `tools/ops/pg-outage-drill.js` | ✅ 9/9 | 2026-11-22 |
-| 5 | 1 小时长稳 | `tools/ops/soak-sample.sh` + `loadtest.js` | ⏳ 待跑（等选时间窗） | — |
+| 4 | 数据库停机 | `tools/ops/pg-outage-drill.js` | ✅ 9/9（Mesh 改造后复测通过） | 2026-12-01 |
+| 5 | 15 分钟长稳基线 | `tools/ops/soak-sample.sh` + `loadtest.js` | ✅ 稳态 RSS +0.11 MB、fd 零增长、错误 0（详 `docs/soak-report.md`） | 2026-11-22 |
+| 6 | 1 小时长稳（含多人） | `tools/ops/soak-sample.sh` + `loadtest.js` | ⏳ 待跑（等选时间窗） | — |
 
 ---
 
@@ -69,7 +70,7 @@ PASS  auth_tokens  170 行
 node tools/e2e/graceful-restart.js 192.168.220.128 8888
 ```
 
-脚本做的事：两个客户端本地签 JWT 进同一房间拿到 `start_call` → 通过 SSH 执行 `systemctl restart webrtc-signaling` → 观察客户端收到什么。
+脚本做的事：两个客户端本地签 JWT 进同一房间确认双方互相发现（`peer_joined` / `joined.peers`）→ 通过 SSH 执行 `systemctl restart webrtc-signaling` → 观察客户端收到什么。
 
 **预期**
 
@@ -83,7 +84,7 @@ node tools/e2e/graceful-restart.js 192.168.220.128 8888
 **实际**
 
 ```
-PASS  重启前双方已在通话中（收到 start_call）
+PASS  重启前双方已在通话中（收到 peer_joined 且名单含对端）
 PASS  重启时客户端收到 server_shutdown（而不是被无声掐断）
 PASS  server_shutdown 带 reason=restart 与 retryAfterMs
 PASS  收到通知后连接被关闭
@@ -155,7 +156,7 @@ PASS  新进程已就绪、房间数归零
 node tools/ops/pg-outage-drill.js 192.168.220.128 8888
 ```
 
-脚本做的事：两个 WS 客户端进房拿到 `start_call` → `systemctl stop postgresql` → 检查通话与 HTTP 接口 → `systemctl start postgresql` → 再检查一遍。
+脚本做的事：两个 WS 客户端进房确认互相发现（`peer_joined`）→ `systemctl stop postgresql` → 检查定向 `ice` 转发与 HTTP 接口 → `systemctl start postgresql` → 再检查一遍。
 
 **预期**
 
@@ -194,9 +195,23 @@ PASS  数据库恢复后，原来的通话连接仍然可用（全程没掉线�
 
 ---
 
-## 5. 1 小时长稳（待跑）
+## 5. 长稳（15 分钟基线 ✅ / 1 小时完整版 ⏳）
 
 **目的**：抓**慢泄漏**和**性能衰减**——5 分钟的压测看不出每小时涨 2 MB 的内存、也看不出 fd 有没有慢慢攒。
+
+### 5.1 15 分钟长稳基线（已通过，2026-11-22）
+
+详见独立报告 **[`docs/soak-report.md`](soak-report.md)**，核心结果：
+
+- **负载**：100 房间 / 200 连接，爬坡 30 秒，稳态 15 分钟（每 30 秒采一次 `/metrics`，共 35 个样本、稳态 30 个样本），转发样本 795,918 条。
+- **稳态窗口判据结果**：
+  - 常驻内存 RSS：25.39 → 25.49 MB（**+0.11 MB / 14 分钟**，噪声量级；空载 22.0 → 稳态 25.4 MB 的 +3.4 MB 是建连一次性分配，不计入泄漏）；
+  - 打开 fd：224 → 224（**零增长**，断开后完整归还至 24）；
+  - 转发延迟 P95 全程 **0.100 ms**、P99 全程 **0.250 ms**；
+  - 错误计数 **0**。
+- **脚本修正**：`tools/ops/soak-sample.sh` 判据已从"首尾样本相减"改为**只比稳态窗口（`ws == 峰值`）前后 4 个样本均值**。
+
+### 5.2 1 小时完整版（待跑）
 
 **计划**
 
@@ -206,23 +221,23 @@ sudo systemctl stop unattended-upgrades prometheus
 ps -eo pid,pcpu,comm --sort=-pcpu | head -5
 
 # 1) 采样器（每 30 秒采一次 /metrics 写 CSV）
-bash tools/ops/soak-sample.sh 192.168.220.128 8888 3600
+bash tools/ops/soak-sample.sh 127.0.0.1 8888 3660 30
 
-# 2) 负载：100 房间 / 200 连接 / 1 小时
-node tools/load/loadtest.js 192.168.220.128 8888 --secret "$JWT_SECRET" \
+# 2) 负载：100 房间 / 200 连接 / 1 小时（或 50 个 4 人多人房间）
+node tools/load/loadtest.js --host 192.168.220.128 --port 8888 --secret "$JWT_SECRET" \
   --rooms 100 --ramp-up 30 --duration 3600 --reset --stats-token "$STATS_TOKEN"
 ```
 
-**判据**
+**判据（只看稳态窗口）**
 
 | 指标 | 通过标准 |
 | --- | --- |
-| RSS | 1 小时增长 < 2 MB，且不单调 |
-| fd | 不随时间为增长（应等于连接数 + ~22） |
+| RSS | 稳态 1 小时增长 < 2 MB，且不单调 |
+| fd | 不随时间增长（应等于连接数 + ~22） |
 | 转发 P95 | 后 30 分钟相对前 30 分钟漂移 < 20% |
 | 错误 | `errors.*` 全为 0 |
 
-**当前状态**：等使用者挑一个"电脑不做重活"的完整时段再跑（负载客户端跑在同一台电脑上，会互相干扰）。跑完把数据补进本节，并写 `docs/soak-report.md`。
+**当前状态**：等使用者挑一个"电脑不做重活"的完整时段再跑（负载客户端跑在同一台电脑上，会互相干扰）。跑完把 1 小时结果追加进 `docs/soak-report.md`。
 
 ---
 
@@ -234,4 +249,5 @@ node tools/load/loadtest.js 192.168.220.128 8888 --secret "$JWT_SECRET" \
 | 2026-11-19 | TURN 动态凭据（coturn REST API） | `--relay` 27/27 | 改 `turn_config.json` 为静态凭据 |
 | 2026-11-20 | 阶段二：房间索引、日志降档、限流/背压、优雅下线 | 30/30、34/34、33/33、6/6 | 回滚二进制 |
 | 2026-11-21 | 阶段四：设备切换、质量面板、聊天、移动端 | 33/33、57/57、62/62 | 回滚 `static/` |
-| 2026-11-22 | 阶段五：`/metrics`、Prometheus、每日备份 | 36/36、34/34、57/57、6/6、5/5、9/9、恢复演练通过 | 卸载 prometheus / `--no-backup` 重跑 |
+| 2026-11-22 | 阶段五：`/metrics`、Prometheus、每日备份、15 分钟长稳 | 36/36、34/34、57/57、6/6、5/5、9/9、恢复演练通过、15 分钟长稳通过 | 卸载 prometheus / `--no-backup` 重跑 |
+| 2026-12-01 | 多人 Mesh（3~4 人多对端 + 定向转发 + 扇出）与演练脚本协议适配 | `ws-smoke` 52/52、`fullstack` 35/35、`browser-e2e` 57/57、`--relay` 62/62、`mesh-e2e` 24/24、`graceful-restart` 6/6、`pg-outage` 9/9 | 回滚 `server` 二进制与 `static/` |

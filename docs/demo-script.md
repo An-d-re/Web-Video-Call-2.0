@@ -1,10 +1,10 @@
-# 演示脚本（v1.0）
+# 演示脚本（v1.5）
 
-> 目标：10 分钟内把「登录 → 建加密房间 → 通话 → 屏幕共享 → 质量面板/切设备/聊天/手机布局 → 异常恢复 → 挂断」走完，
+> 目标：12 分钟内把「登录 → 建加密房间 → 1:1 通话 → 3 人 Mesh 多人通话 → 屏幕共享 → 质量面板/切设备/聊天/手机布局 → 异常恢复 → 挂断」走完，
 > 每一步都能说出**它背后是哪段代码/哪个协议**，而不是只看到画面动。
 >
 > 演示环境：本机 VMware 里的 Ubuntu 24.04（`https://192.168.220.128`），
-> 三个服务 `webrtc-auth`、`webrtc-signaling`、`coturn`，数据库 PostgreSQL。
+> 核心服务 `nginx`、`webrtc-auth`、`webrtc-signaling`、`postgresql`、`coturn`、`prometheus`。
 
 ---
 
@@ -72,7 +72,19 @@ sudo -u postgres psql -d webrtc -c "select id, title, owner_id from rooms order 
 - **预期**：本地预览出画面，远端也出画面；状态栏「通话中」。
 - **讲解**：设备是**按需开启**的，进房不会偷偷抢摄像头。关闭摄像头用 `track.enabled=false`（对方看到「已关闭」），和「从未开启」是两个不同状态——这个区分在 `CONTEXT.md` 里有定义。
 
-### 5. 屏幕共享（90 秒）★ 本轮新增
+### 4b. 第三人加入：3 人 Mesh 多人通话（60 秒）★ 本轮新增
+
+- **操作**：打开第三个浏览器窗口（或第三台设备 C，用无痕模式避免共享 Cookie），登录第三个账号 → 点侧边栏的「答辩演示」房间 → 输密码 `1234` 进房 → 开启摄像头。
+- **预期**：
+  - 界面自动切到多人宫格，A、B、C 三人各自看到另外两人的画面（每人 2 条 `RTCPeerConnection`）；
+  - 聊天发一条消息，另外两人同时收到；
+  - 让 C 点「挂断 / 离开房间」→ A 和 B 的画面自动收掉 C 的格子，A 与 B 的 1:1 通话不中断。
+- **讲解**（加分点）：
+  1. **为什么不会撞 Offer（glare）**：新协议删掉了 `start_call`，改由 `joined` 下发在场名单 `peers[]`，建连方向永远是**后进者向已在场的每个人发 Offer**，老成员在 `peer_joined` 里只建连接等着收 Offer。
+  2. **定向转发 vs 扇出**：`offer`/`answer`/`ice` 必须带 `to` 与 `from`（`peerId`，服务端校验防冒名）定向送给指定人；`chat`/`video_mute`/`mic_mute` 由服务端房内扇出并统一补 `from`。
+  3. **3 人自动降 480p**：Mesh 拓扑下每人要上行 N−1 路流，房间达到 3 人时前端自动把采集降到 `640×480 @ ≤24fps`；超过 4 人就需要上 SFU（见 `docs/multiparty-sfu-design.md`）。
+
+### 5. 屏幕共享（90 秒）
 
 - **操作**：A 点「共享屏幕」→ 浏览器弹选择器 → 选「整个屏幕」或某个窗口 → 分享。
 - **预期**：
@@ -156,22 +168,26 @@ node tools/e2e/browser-e2e.js 192.168.220.128 --relay
 ```
 输出里会有「A/B 的候选对本地是中继（媒体经 TURN 转发）」——同网段 P2P 本来就能通，**只有强制 relay 全绿才能证明 TURN 可用**。
 
-**2. 三层测试的通过数**
+**2. 四层测试与演练的通过数**
 
 | 层 | 命令 | 结果 |
 |---|---|---|
-| 协议层（直接说 WebSocket 协议） | `JWT_SECRET=<虚机密钥> node tools/e2e/ws-smoke.js 192.168.220.128 8888` | 36/36 |
-| 全栈层（nginx + Go + PG + WSS） | `node tools/e2e/e2e-fullstack.js 192.168.220.128` | 34/34 |
-| 浏览器层（真 Edge + 假摄像头，含屏幕共享/质量/聊天/手机布局） | `node tools/e2e/browser-e2e.js 192.168.220.128` | 57/57（强制中继 62/62） |
+| 协议层（WebSocket 协议 + 4 人容量 + 定向/扇出 + 限流） | `JWT_SECRET=<虚机密钥> node tools/e2e/ws-smoke.js 192.168.220.128 8888` | **52/52** |
+| 全栈层（nginx + Go + PG + WSS + 新协议入房/转发） | `node tools/e2e/e2e-fullstack.js 192.168.220.128` | **35/35** |
+| 1:1 浏览器层（真 Edge + 假摄像头，含屏幕共享/质量/聊天/切设备/手机布局） | `node tools/e2e/browser-e2e.js 192.168.220.128` | **57/57**（强制 TURN 中继 **62/62**） |
+| 3 人 Mesh 浏览器层（3 个真 Edge 互见两路画面 + 聊天 + 退房收格） | `node tools/e2e/mesh-e2e.js 192.168.220.128` | **24/24** |
+| 故障演练（优雅下线 / SIGKILL / 数据库停机 / 备份恢复） | `graceful-restart.js`、`pg-outage-drill.js`、`restore-drill.sh` | **6/6 · 5/5 · 9/9 · 4 表一致** |
+| 性能与长稳（2000 连接压测 + 15 分钟长稳） | `tools/load/loadtest.js`、`tools/ops/soak-sample.sh` | 转发 P95 **0.1 ms** / P99 **0.25 ms**；15 分钟稳态 RSS **+0.11 MB**、fd 零增长 |
 
 **3. 一句话架构**
 
-> 信令用 C++/muduo 做长连接转发（只验 JWT 签名，不碰数据库），认证与房间元数据用 Go + PostgreSQL，
-> nginx 统一入口（HTTPS + WSS 反代），媒体走 WebRTC P2P，跨网段时由 coturn 中继，
-> 凭据是每次通话现签的临时用户名密码（coturn REST API），2 小时过期。
+> 信令用 C++/muduo 做长连接定向转发与房间扇出（只验 JWT 签名，不碰数据库），认证与房间元数据用 Go + PostgreSQL，
+> nginx 统一入口（HTTPS + WSS 反代），媒体走 WebRTC P2P（支持 1:1 及 3~4 人 Mesh），跨网段时由 coturn 中继，
+> 凭据是每次入房现签的临时用户名密码（coturn REST API），2 小时过期；监控走自研 `/metrics` + Prometheus。
 
-**4. 已知没有做的**（主动说，比被问出来好）
+**4. 已知边界与明确没做的**（主动说，比被问出来好）
 
-- 没做压测：并发上限目前只有设计文档里的容量模型，没有实测数字。
-- 没做可观测性：没有 metrics/tracing，排障靠日志。
-- 没做多人：只有一对一，多人 SFU 有设计文档、没有代码。
+- **多人上限 4 人（Mesh），未实现 SFU**：超过 4 人时 Mesh 上行 N−1 路在弱网下会吃紧；SFU 架构、Simulcast 选层与房间调度已完成详细设计（`docs/multiparty-sfu-design.md`），未写代码。
+- **单实例部署，无多节点集群**：数据库挂了通话不断、进程被 `kill -9` 2.1 秒自愈均有演练数据；但整机故障仍为单点（分布式方案见 `docs/ha-scaling-design.md`）。
+- **1 小时长稳与慢客户端背压实测待补**：已跑完 15 分钟长稳基线（稳态 RSS +0.11 MB、fd 零增长）；256 KiB 慢客户端背压有代码判定，尚未用"故意不读数据"的客户端实测触发。
+- **监控无 Grafana 大屏与告警推送**：Prometheus 只听 `127.0.0.1:9090`，当前通过 HTTP API 或 SSH 端口转发查看。
