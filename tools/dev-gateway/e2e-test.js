@@ -249,28 +249,31 @@ async function main() {
     check('18. 实时房间列表显示在线人数', !!live && live.peers === 1,
         live ? 'peers=' + live.peers : '未出现在列表');
 
-    // 第二个人进来 → 双方 start_call
+    // 第二个人进来 → c2 的 joined 带在场名单，c1 收到 peer_joined
     const c2 = await WsClient.connect();
     c2.send({ type: 'auth', token: tokenB });
-    await c2.waitFor((x) => x.type === 'auth_ok' || x.type === 'error');
+    const aok2 = await c2.waitFor((x) => x.type === 'auth_ok' || x.type === 'error');
     c2.send({ type: 'join_room', roomToken: bOpenToken });
 
-    const sc1 = await c1.waitForNew((x) => x.type === 'start_call', 3000).catch(() => null);
-    const sc2 = await c2.waitFor((x) => x.type === 'start_call', 3000).catch(() => null);
-    check('19. 房间满后双方收到 start_call', !!sc1 && !!sc2, sc1 ? '双方均收到' : '未收到');
-    check('19b. start_call 带对端身份',
-        !!sc1 && sc1.peer && sc1.peer.displayName === '客人小明' && sc1.initiator === true,
-        sc1 && sc1.peer ? 'peer=' + sc1.peer.displayName : '无 peer');
+    const j2 = await c2.waitForNew((x) => x.type === 'joined' || x.type === 'error', 3000).catch(() => null);
+    const pj1 = await c1.waitForNew((x) => x.type === 'peer_joined', 3000).catch(() => null);
+    check('19. 第二人入房：新人收到名单且老人收到 peer_joined',
+        !!j2 && Array.isArray(j2.peers) && j2.peers.length === 1 && !!pj1,
+        j2 && pj1 ? 'peers=' + j2.peers.length + ' peer=' + (pj1.peer && pj1.peer.displayName) : '未收到');
+    check('19b. peer_joined 带对端身份与 peerId',
+        !!pj1 && pj1.peer && pj1.peer.displayName === '客人小明' && pj1.peer.peerId === aok2.peerId,
+        pj1 && pj1.peer ? 'peer=' + pj1.peer.displayName + ' id=' + pj1.peer.peerId : '无 peer');
 
-    // 重复入房：幂等，且不能再触发 start_call
-    const before = c1.messages.filter((x) => x.type === 'start_call').length;
+    // 重复入房：幂等，且不能再广播 peer_joined
+    const before = c2.messages.filter((x) => x.type === 'peer_joined').length;
     c1.send({ type: 'join_room', roomToken: openToken });
     m = await c1.waitForNew((x) => x.type === 'joined' || x.type === 'error');
     await sleep(300);
-    const after = c1.messages.filter((x) => x.type === 'start_call').length;
-    check('20. 重复入房返回 inCall=true', m.type === 'joined' && m.inCall === true,
-        m.type + ' inCall=' + m.inCall);
-    check('20b. 重复入房不再触发 start_call', before === after, before + ' → ' + after);
+    const after = c2.messages.filter((x) => x.type === 'peer_joined').length;
+    check('20. 重复入房返回 inCall=true 且名单含对端',
+        m.type === 'joined' && m.inCall === true && Array.isArray(m.peers) && m.peers.length === 1,
+        m.type + ' inCall=' + m.inCall + ' peers=' + (m.peers && m.peers.length));
+    check('20b. 重复入房不再触发 peer_joined', before === after, before + ' → ' + after);
 
     // 未鉴权就入房
     const c3 = await WsClient.connect();

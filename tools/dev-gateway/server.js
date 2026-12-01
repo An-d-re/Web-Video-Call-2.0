@@ -7,7 +7,7 @@
  * 用一个端口同时模拟 nginx + C++ 信令服务：
  *   GET  /            → 托管 static/ 目录
  *   *    /api/*       → 反代到 Go auth 服务（真数据库、真令牌）
- *   WS   /ws          → 假信令：实现 auth / auth_ok / join_room / joined / start_call / error
+ *   WS   /ws          → 假信令：实现 auth / auth_ok / join_room / joined / peer_joined / peer_left / 定向转发 / 扇出 / error
  *
  * 目的：在没有阿里云服务器的环境下，把前端"登录 → 鉴权 → 入房"整条链路跑起来。
  * 假信令只实现协议，不实现媒体；等服务器可用时换成真 C++ 服务，前端一行不用改。
@@ -27,6 +27,7 @@ const PORT = Number(process.env.GATEWAY_PORT || 8890);
 const AUTH_URL = process.env.AUTH_URL || 'http://127.0.0.1:8080';
 const JWT_SECRET = process.env.JWT_SECRET || '';
 const AUTH_TIMEOUT_MS = Number(process.env.AUTH_TIMEOUT_MS || 5000);
+const MAX_ROOM_PEERS = Math.max(2, Math.min(8, Number(process.env.MAX_ROOM_PEERS || 4)));
 const STATIC_DIR = path.resolve(__dirname, '..', '..', 'static');
 const CLOCK_SKEW = 60;
 
@@ -159,6 +160,12 @@ const sessions = new Set();
 // 运行时房间：房间的权威数据（是否存在/标题/密码）在 PostgreSQL，由 auth 服务负责。
 // 这里只记"谁现在连着"，房间空了就删。
 const rooms = new Map();  // roomId -> [session]
+let peerSeq = 0;
+
+function makePeerId() {
+    peerSeq += 1;
+    return 'p' + peerSeq + '_' + crypto.randomBytes(4).toString('hex');
+}
 
 function send(ws, obj) {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(obj));
@@ -173,29 +180,40 @@ function selfOf(s) {
     return {
         userId: c.sub || 0,
         username: c.username || 'guest',
-        displayName: c.name || c.username || '游客',
+        displayName: c.displayName || c.name || c.username || '游客',
+        peerId: s.peerId,
     };
 }
 
-function peerOf(s) {
-    const list = rooms.get(s.roomId);
-    if (!list) return null;
-    return list.find((x) => x !== s) || null;
+function sendJoined(s, roomId, list) {
+    const peers = list.filter((m) => m !== s).map(selfOf);
+    send(s.ws, {
+        type: 'joined',
+        roomId: roomId,
+        self: selfOf(s),
+        peers: peers,
+        peerCount: list.length,
+        maxPeers: MAX_ROOM_PEERS,
+        inCall: peers.length > 0,
+    });
 }
 
-function leaveRoom(s) {
+function leaveRoom(s, reason = 'disconnect') {
     if (!s.roomId) return;
-    const list = rooms.get(s.roomId);
+    const oldRoomId = s.roomId;
+    const list = rooms.get(oldRoomId);
     s.roomId = null;
     if (!list) return;
 
     const i = list.indexOf(s);
     if (i >= 0) list.splice(i, 1);
 
-    const peer = list[0];
-    if (peer) send(peer.ws, { type: 'bye' });
+    const me = selfOf(s);
+    for (const m of list) {
+        send(m.ws, { type: 'peer_left', peer: me, reason: reason });
+    }
 
-    if (list.length === 0) rooms.delete(s.roomId);
+    if (list.length === 0) rooms.delete(oldRoomId);
 }
 
 function handleMessage(s, raw) {
@@ -224,7 +242,8 @@ function handleMessage(s, raw) {
             type: 'auth_ok',
             userId: r.claims.sub,
             username: r.claims.username,
-            displayName: r.claims.name || r.claims.username,
+            displayName: r.claims.displayName || r.claims.name || r.claims.username,
+            peerId: s.peerId,
         });
         return;
     }
@@ -264,19 +283,19 @@ function handleMessage(s, raw) {
 
         // 幂等：已经在这个房间里
         if (list && list.indexOf(s) >= 0) {
-            send(ws, {
-                type: 'joined', roomId: roomId, peers: list.length,
-                inCall: list.length >= 2, self: selfOf(s),
-            });
+            sendJoined(s, roomId, list);
             return;
         }
 
-        if (list && list.length >= 2) {
+        if (list && list.length >= MAX_ROOM_PEERS) {
             sendError(ws, 'room_full', '房间已满');
             return;
         }
 
-        leaveRoom(s);           // 先从旧房间摘掉（会通知旧对端）
+        if (s.roomId && s.roomId !== roomId) {
+            leaveRoom(s, 'switch');   // 先从旧房间摘掉（通知旧房间成员）
+        }
+        list = rooms.get(roomId);
         if (!list) {
             list = [];
             rooms.set(roomId, list);
@@ -284,34 +303,65 @@ function handleMessage(s, raw) {
         list.push(s);
         s.roomId = roomId;
 
-        send(ws, {
-            type: 'joined', roomId: roomId, peers: list.length,
-            inCall: list.length >= 2, self: selfOf(s),
-        });
-        console.log('[ws] ' + selfOf(s).displayName + ' 加入房间 ' + roomId + '（' + list.length + '/2）');
+        sendJoined(s, roomId, list);
+        console.log('[ws] ' + selfOf(s).displayName + ' 加入房间 ' + roomId + '（' + list.length + '/' + MAX_ROOM_PEERS + '）');
 
-        if (list.length === 2) {
-            const a = list[0];
-            const b = list[1];
-            send(a.ws, { type: 'start_call', initiator: true, peer: selfOf(b) });
-            send(b.ws, { type: 'start_call', initiator: false, peer: selfOf(a) });
-            console.log('[ws] 房间 ' + roomId + ' 已满，开始通话（假媒体）');
+        const me = selfOf(s);
+        for (const m of list) {
+            if (m !== s) send(m.ws, { type: 'peer_joined', peer: me });
         }
         return;
     }
 
-    if (msg.type === 'offer' || msg.type === 'answer' || msg.type === 'ice' ||
-        msg.type === 'video_mute' || msg.type === 'mic_mute') {
-        const peer = peerOf(s);
-        if (peer) send(peer.ws, msg);
+    // 定向转发：offer / answer / ice 必须带 to 且 from 等于自己的 peerId
+    if (msg.type === 'offer' || msg.type === 'answer' || msg.type === 'ice') {
+        if (!s.authed) {
+            sendError(ws, 'unauthorized', '请先登录');
+            return;
+        }
+        if (!msg.to || msg.from !== s.peerId) {
+            sendError(ws, 'bad_request', '转发消息必须带 to，且 from 必须等于自己的 peerId');
+            return;
+        }
+        const list = rooms.get(s.roomId);
+        const target = list && list.find((m) => m !== s && m.peerId === msg.to);
+        if (!target) {
+            sendError(ws, 'peer_not_found', '对端已离开');
+            return;
+        }
+        send(target.ws, msg);
         return;
     }
 
-    if (msg.type === 'bye') {
-        const peer = peerOf(s);
-        leaveRoom(s);
+    // 房内扇出：chat / video_mute / mic_mute 由服务端补写 from
+    if (msg.type === 'chat' || msg.type === 'video_mute' || msg.type === 'mic_mute') {
+        if (!s.authed) {
+            sendError(ws, 'unauthorized', '请先登录');
+            return;
+        }
+        let fwd;
+        if (msg.type === 'chat') {
+            if (typeof msg.text !== 'string' || !msg.text) {
+                sendError(ws, 'bad_request', 'chat 消息缺少 text');
+                return;
+            }
+            const text = Array.from(msg.text).slice(0, 500).join('');
+            fwd = { type: 'chat', text: text, from: s.peerId };
+        } else {
+            fwd = Object.assign({}, msg, { from: s.peerId });
+        }
+        const list = rooms.get(s.roomId);
+        if (list) {
+            for (const m of list) {
+                if (m !== s) send(m.ws, fwd);
+            }
+        }
+        return;
+    }
+
+    if (msg.type === 'bye' || msg.type === 'leave_room') {
+        leaveRoom(s, msg.type === 'leave_room' ? 'left' : 'bye');
         send(ws, { type: 'bye_ack' });
-        if (peer) send(peer.ws, { type: 'bye' });
         return;
     }
 }
@@ -335,7 +385,7 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 wss.on('connection', (ws) => {
-    const s = { ws: ws, authed: false, user: null, roomId: null, deadline: Date.now() + AUTH_TIMEOUT_MS };
+    const s = { ws: ws, peerId: makePeerId(), authed: false, user: null, roomId: null, deadline: Date.now() + AUTH_TIMEOUT_MS };
     sessions.add(s);
 
     ws.on('message', (data) => handleMessage(s, data.toString()));

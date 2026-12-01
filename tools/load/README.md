@@ -1,12 +1,12 @@
 # 信令压测（tools/load）
 
-只回答一个问题：**这台机器能同时扛多少路一对一通话的信令？**
+只回答一个问题：**这台机器能同时扛多少路通话（1:1 或多人 Mesh）的信令？**
 
 不是"挂着几千个 socket 看连不连得上"——那样测出来的是操作系统的 TCP 栈。
 这里每个连接都完整走一遍真实业务顺序：
 
 ```
-握手 → auth → join_room → 收 start_call → offer/answer 转发 → ICE 互发 → bye
+握手 → auth（取 peerId）→ join_room（拿在场名单）→ 后进者发定向 offer/answer → 定向 ICE 互发 + 扇出 mute → bye
 ```
 
 所以测出来的数字，和用户实际感受到的延迟是同一件事。
@@ -50,7 +50,8 @@ node tools/load/loadtest.js --host 192.168.220.128 --mode signaling \
 | `--secret` | `$JWT_SECRET` | signaling 模式必需，必须与服务端一致，否则一片 `invalid_token` |
 | `--stats-token` | `$STATS_TOKEN` | 拿服务端 `/stats` 快照；不给就只输出客户端侧数字 |
 | `--reset` | 关 | 开跑前调 `/stats?reset=1` 清一次窗口，只统计本轮（**对比两轮稳定性时必须加**） |
-| `--rooms` | `50` | 房间数，每房 2 个连接，所以连接数 = 2 × rooms |
+| `--rooms` | `50` | 房间数，连接数 = `rooms × peers-per-room` |
+| `--peers-per-room` | `2` | 每房间人数（支持 `2~8`，不可超过服务端 `MAX_ROOM_PEERS`，默认 4） |
 | `--ramp-up` | `5` | 爬坡秒数，200 房间建议 ≥20 |
 | `--duration` | `30` | 稳态秒数（爬坡结束后才开始计） |
 | `--ice-per-sec` | `4` | 每个连接每秒发多少 ICE 探针（真实 WebRTC 在连通后就基本不发，这里是故意加压） |
@@ -107,7 +108,7 @@ node tools/load/loadtest.js --merge a.json,b.json
 ## 已知坑
 
 1. **`offer→answer` 曾经稳定多出 43ms**。原因不是代码逻辑，是服务端 socket 没关 Nagle：
-   服务端刚写完 `start_call`，紧接着转发 `offer`，第二个小包被 Nagle 压住等对端延迟 ACK（40ms）。
+   服务端刚写完入房通知（早期为 `start_call`，现为 `joined`/`peer_joined`），紧接着转发 `offer`，第二个小包被 Nagle 压住等对端延迟 ACK（40ms）。
    已在 `server.cpp` 的 `onConnection` 里 `conn->setTcpNoDelay(true)` 修掉，修完 P95 从 50ms 降到 1~2ms。
    **如果以后又看到 40ms 整数倍，先查 Nagle。**
 2. 密钥不一致时是一片 `invalid_token`，别当代码 bug 查。压测脚本会提示。`/stats` 的直方图**默认是进程启动以来的累计值**，不加 `--reset` 时两轮的数字会互相污染，"看起来稳定"其实是历史平均。

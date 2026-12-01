@@ -3,8 +3,8 @@
 //
 // 为什么不用"挂着几千个 socket"的方式测：
 //   那样测出来的是操作系统的 TCP 栈，不是我们的业务容量。
-//   这里每个连接都完整走一遍：握手 → auth → join_room → start_call →
-//   offer/answer → ICE 互发 → 挂断，和浏览器里的顺序一致。
+//   这里每个连接都完整走一遍：握手 → auth（取 peerId）→ join_room（拿在场名单）→
+//   后进者向在场成员发定向 offer/answer → 定向 ICE 互发 + 扇出 mute → 挂断，和浏览器里的顺序一致。
 //
 // 两种模式：
 //   --mode signaling  本地用 JWT_SECRET 直接签 token，只压 C++ 信令服务。
@@ -67,6 +67,7 @@ const CFG = {
   mode: str(args.mode, 'signaling'),
   secret: str(args.secret, process.env.JWT_SECRET || ''),
   rooms: num(args.rooms, 50),
+  peersPerRoom: Math.max(2, Math.min(8, num(args['peers-per-room'], 2))),
   rampUp: num(args['ramp-up'], 5),
   duration: num(args.duration, 30),
   icePerSec: num(args['ice-per-sec'], 4),
@@ -87,8 +88,8 @@ const CFG = {
 const now = () => Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// 这些消息后续会被 waitFor 消费，其余（video_mute / bye 之类）直接丢弃
-const KEEP_TYPES = new Set(['auth_ok', 'joined', 'start_call', 'offer', 'answer', 'error']);
+// 这些消息后续会被 waitFor 消费，其余（video_mute / bye_ack 之类）直接丢弃
+const KEEP_TYPES = new Set(['auth_ok', 'joined', 'peer_joined', 'error']);
 
 // ---------------- 延迟直方图 ----------------
 // 与 server.cpp 的 /stats 用同一套桶边界，方便两边数字对照。
@@ -226,13 +227,16 @@ function bump(map, key, n = 1) {
 class Peer {
   constructor(roomId, index, tokens) {
     this.roomId = roomId;
-    this.index = index;          // 房间内序号：0 = 先入房（服务端判为 initiator）
+    this.index = index;          // 房间内序号：0 = 先入房，>0 = 后进者（主动向在场成员发 offer）
     this.tokens = tokens;        // { access, room }
     this.ws = null;
     this.inbox = [];
     this.waiters = [];
     this.closed = false;
-    this.isInitiator = false;
+    this.peerId = '';
+    this.existingPeers = [];     // 入房瞬间已在场成员的 peerId 列表
+    this.remotePeers = new Set(); // 当前房间内其他在线成员的 peerId
+    this.pendingOffers = new Map(); // targetPeerId -> { t0, resolve }
     this.startAt = 0;
     this.probeSeq = 0;
     this.pendingProbes = new Map();  // seq -> 发出时间
@@ -276,10 +280,52 @@ class Peer {
     bump(M.recv, msg.type || 'unknown');
 
     // ICE 探针走快速通道：收到就立刻回，不等轮询。
-    // 走 inbox 会被 20ms 的轮询周期拖成几十毫秒，测出来的是客户端自己的延迟。
+    // 走 inbox 会被轮询周期拖成几十毫秒，测出来的是客户端自己的延迟。
     if (msg.type === 'ice' && typeof msg.probe === 'number') {
-      if (this.onEcho(msg)) return;
-      this.echoProbe(msg);
+      if (msg.echo === true) {
+        this.onEcho(msg);
+      } else {
+        this.echoProbe(msg);
+      }
+      return;
+    }
+
+    // 房间成员增量事件与 Mesh 协商事件即时处理，避免多人爬坡期间丢消息或漏回 answer
+    if (msg.type === 'peer_joined' && msg.peer && msg.peer.peerId) {
+      this.remotePeers.add(msg.peer.peerId);
+    }
+    if (msg.type === 'peer_left' && msg.peer && msg.peer.peerId) {
+      this.remotePeers.delete(msg.peer.peerId);
+      const po = this.pendingOffers.get(msg.peer.peerId);
+      if (po) {
+        this.pendingOffers.delete(msg.peer.peerId);
+        po.resolve(null);
+      }
+      return;
+    }
+    if (msg.type === 'offer' && msg.from) {
+      this.remotePeers.add(msg.from);
+      if (CFG.trace) {
+        console.log(`[trace ${this.roomId}#${this.index}] offer recv from=${msg.from}, 发出 ${msg.t ? Date.now() - msg.t : '?'}ms 前`);
+      }
+      this.send({
+        type: 'answer',
+        from: this.peerId,
+        to: msg.from,
+        sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n',
+      });
+      if (CFG.trace) console.log(`[trace ${this.roomId}#${this.index}] answer sent to=${msg.from}`);
+      return;
+    }
+    if (msg.type === 'answer' && msg.from) {
+      const po = this.pendingOffers.get(msg.from);
+      if (po) {
+        this.pendingOffers.delete(msg.from);
+        const dt = now() - po.t0;
+        histAdd(M.offerAnswer, dt * 1000);
+        if (CFG.trace) console.log(`[trace ${this.roomId}#${this.index}] answer recv from=${msg.from} +${dt}ms`);
+        po.resolve(msg);
+      }
       return;
     }
 
@@ -290,6 +336,10 @@ class Peer {
         w.resolve(msg);
         return;
       }
+    }
+    if (msg.type === 'error') {
+      bump(M.errors, 'server:' + (msg.code || 'unknown'));
+      return;
     }
     // 只保留后续还会被 waitFor 的消息，避免稳态期间 inbox 无限增长
     if (KEEP_TYPES.has(msg.type)) this.inbox.push(msg);
@@ -339,6 +389,7 @@ class Peer {
       bump(M.errors, 'auth:' + res.code);
       throw new Error('auth failed: ' + res.code);
     }
+    this.peerId = res.peerId || '';
     histAdd(M.auth, (now() - t0) * 1000);
   }
 
@@ -350,48 +401,69 @@ class Peer {
       bump(M.errors, 'join:' + res.code);
       throw new Error('join failed: ' + res.code);
     }
+    if (!this.peerId && res.self && res.self.peerId) this.peerId = res.self.peerId;
+    const roster = Array.isArray(res.peers) ? res.peers : [];
+    this.existingPeers = roster.map((p) => p && p.peerId).filter(Boolean);
+    for (const pid of this.existingPeers) this.remotePeers.add(pid);
     histAdd(M.join, (now() - t0) * 1000);
   }
 
-  async startCall() {
-    const msg = await this.waitFor((m) => m.type === 'start_call', CFG.duration * 1000 + 30000);
-    this.isInitiator = msg.initiator === true;
+  // 等房间里至少有一个对端（先入房的人等 peer_joined；后进者 joined.peers 已经非空）
+  async waitReady() {
+    if (this.remotePeers.size === 0) {
+      await this.waitFor((m) => m.type === 'peer_joined', CFG.rampUp * 1000 + CFG.duration * 1000 + 30000);
+    }
     this.startAt = now();
   }
 
+  // 按新协议：后进者向入房时已在场的每个对端发定向 offer，老成员在 onMessage 里自动回 answer
   async negotiate() {
+    if (this.existingPeers.length === 0) return;
     const trace = (s) => { if (CFG.trace) console.log(`[trace ${this.roomId}#${this.index}] ${s}`); };
-    if (this.isInitiator) {
-      const t0 = now();
-      this.send({ type: 'offer', t: Date.now(), sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' });
-      trace('offer sent');
-      const ans = await this.waitFor((m) => m.type === 'answer' || m.type === 'error');
-      trace(`answer recv +${now() - t0}ms`);
-      if (ans.type === 'error') {
-        bump(M.errors, 'offer:' + ans.code);
-        return;
-      }
-      histAdd(M.offerAnswer, (now() - t0) * 1000);
-    } else {
-      const offer = await this.waitFor((m) => m.type === 'offer' || m.type === 'error');
-      trace(`offer recv, 发出函数 ${offer.t ? Date.now() - offer.t : '?'}ms 前`);
-      if (offer.type === 'error') {
-        bump(M.errors, 'wait_offer:' + offer.code);
-        return;
-      }
-      this.send({ type: 'answer', sdp: 'v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' });
-      trace('answer sent');
-    }
+    const waits = this.existingPeers.map((targetId) => new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.pendingOffers.delete(targetId)) {
+          bump(M.errors, 'offer_timeout');
+          resolve(null);
+        }
+      }, CFG.probeTimeout);
+      this.pendingOffers.set(targetId, {
+        t0: now(),
+        resolve: (m) => {
+          clearTimeout(timer);
+          resolve(m);
+        },
+      });
+      this.send({
+        type: 'offer',
+        from: this.peerId,
+        to: targetId,
+        t: Date.now(),
+        sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n',
+      });
+      trace(`offer sent to=${targetId}`);
+    }));
+    await Promise.all(waits);
   }
 
-  // 稳态流量：ICE 探针（带 seq，对端原样回） + 周期性 mute 状态
+  // 稳态流量：定向 ICE 探针（轮询房间内各对端，对端带 echo:true 原样回） + 周期性扇出 mute 状态
   async traffic(deadline) {
     const intervalMs = Math.max(10, Math.floor(1000 / Math.max(1, CFG.icePerSec)));
     let lastMuteAt = 0;
     while (now() < deadline && !this.closed) {
-      const seq = ++this.probeSeq;
-      this.pendingProbes.set(seq, now());
-      this.send({ type: 'ice', candidate: 'candidate:1 1 udp 1 127.0.0.1 5000 typ host', probe: seq });
+      const targets = Array.from(this.remotePeers);
+      if (targets.length > 0) {
+        const seq = ++this.probeSeq;
+        const targetId = targets[seq % targets.length];
+        this.pendingProbes.set(seq, now());
+        this.send({
+          type: 'ice',
+          from: this.peerId,
+          to: targetId,
+          candidate: 'candidate:1 1 udp 1 127.0.0.1 5000 typ host',
+          probe: seq,
+        });
+      }
       if (now() - lastMuteAt > 5000) {
         lastMuteAt = now();
         this.send({ type: 'video_mute', muted: false, screen: false });
@@ -408,10 +480,17 @@ class Peer {
     }
   }
 
-  // 对端发来的 ICE 探针原样回送，用于测一个来回的 RTT
+  // 对端发来的 ICE 探针定向原样回送（带 echo:true），用于测一个来回的 RTT
   echoProbe(msg) {
-    if (msg && msg.type === 'ice' && typeof msg.probe === 'number') {
-      this.send({ type: 'ice', candidate: 'candidate:2 1 udp 1 127.0.0.1 5001 typ host', probe: msg.probe });
+    if (msg && msg.type === 'ice' && typeof msg.probe === 'number' && msg.from) {
+      this.send({
+        type: 'ice',
+        from: this.peerId,
+        to: msg.from,
+        candidate: 'candidate:2 1 udp 1 127.0.0.1 5001 typ host',
+        probe: msg.probe,
+        echo: true,
+      });
       return true;
     }
     return false;
@@ -434,12 +513,14 @@ class Peer {
       await this.connect();
       await this.auth();
       await this.join();
-      await this.startCall();
+      await this.waitReady();
       await this.negotiate();
 
-      // 稳态期间 ICE 探针在 onMessage 里就回掉了，这里只管按节奏发
+      // 稳态期间 ICE 探针与晚到者的 offer 在 onMessage 里即时响应，这里只管按节奏发
       await this.traffic(deadline);
 
+      // 等在途 ICE 探针与回显收完，避免同时发 bye 触发无意义的 peer_not_found
+      await sleep(150);
       this.send({ type: 'bye' });
       await sleep(50);
     } catch (e) {
@@ -541,7 +622,8 @@ async function runScenario() {
     }
   }
 
-  console.log(`==> 目标=ws://${CFG.host}:${CFG.port}/ws 房间=${rooms.length} 连接=${rooms.length * 2}`);
+  const total = rooms.length * CFG.peersPerRoom;
+  console.log(`==> 目标=ws://${CFG.host}:${CFG.port}/ws 房间=${rooms.length}（每房 ${CFG.peersPerRoom} 人）连接=${total}`);
   console.log(`    爬坡=${CFG.rampUp}s 稳态=${CFG.duration}s ICE=${CFG.icePerSec}/秒/连接`);
 
   // 清一次服务端计数窗口：否则 /stats 是累计值，上一轮的延迟会混进来，
@@ -557,7 +639,6 @@ async function runScenario() {
   }
 
   const peers = [];
-  const total = CFG.rooms * 2;
   const rampPerPeer = CFG.rampUp > 0 ? (CFG.rampUp * 1000) / total : 0;
   const startedAt = now();
   const deadline = startedAt + CFG.rampUp * 1000 + CFG.duration * 1000;
@@ -572,7 +653,7 @@ async function runScenario() {
   const tasks = [];
   let idx = 0;
   for (const roomId of rooms) {
-    for (let slot = 0; slot < 2; slot++) {
+    for (let slot = 0; slot < CFG.peersPerRoom; slot++) {
       const uid = userIdBase + idx;
       const name = `lt${uid}`;
       let tokens;
@@ -599,6 +680,7 @@ async function runScenario() {
       port: CFG.port,
       mode: CFG.mode,
       rooms: CFG.rooms,
+      peersPerRoom: CFG.peersPerRoom,
       connections: total,
       rampUpSeconds: CFG.rampUp,
       durationSeconds: CFG.duration,
