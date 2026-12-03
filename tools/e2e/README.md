@@ -81,8 +81,7 @@ SSH_KEY=~/.ssh/vmkey SSH_USER=andres SSH_HOST=192.168.220.128 SSH_PASSWORD='***'
 headless 里没有屏幕选择器，`getDisplayMedia()` 会直接 reject。脚本注入一个替身：把
 `navigator.mediaDevices.getDisplayMedia` 换成 `getUserMedia({video:true})`（同样产出一条真实视频轨），
 这样能完整验证**页面自己的逻辑**——按钮状态、`replaceTrack` 换源、`signalingState` 不变（证明没重协商）、
-对端 `screen` 标记与角标、停止共享后恢复摄像头。真实屏幕采集属于浏览器能力，用人工演示验证（见
-`docs/demo-script.md`）。
+对端 `screen` 标记与角标、停止共享后恢复摄像头。真实屏幕采集属于浏览器能力，通过人工桌面端实测验证。
 
 ### 质量面板 / 聊天 / 设备切换 / 手机布局是怎么测的
 

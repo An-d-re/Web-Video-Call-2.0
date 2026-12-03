@@ -41,3 +41,6 @@ _install/
 # 本地开发网关的依赖与 npm 缓存（都在工作区内，避免污染 C 盘）
 tools/dev-gateway/node_modules/
 .npm-cache/
+
+# 课程提交 Word 文档（含实名信息且体积较大，仅保留本地）
+docs/*.docx

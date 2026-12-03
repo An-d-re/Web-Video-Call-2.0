@@ -48,10 +48,8 @@
 | `deploy/` | 生产部署：systemd unit、nginx 站点、env 模板、一键脚本 `install.sh` |
 | `CONTEXT.md` | 领域词汇表 |
 | `docs/project-report.md` | **主文档**：项目定位、系统架构、功能清单、技术栈、里程碑 |
-| `docs/implementation-plan-m1.md` | **M1 实施计划**：基础设施改善 + 登录与数据库（开工方案） |
 | `docs/ha-scaling-design.md` | 详细设计：高可用与高并发（分布式化、容量模型、压测与故障演练） |
 | `docs/multiparty-sfu-design.md` | 详细设计：多人通话 / 直播（Mesh→SFU、房间调度、扇出控制、直播分层） |
-| `docs/demo-script.md` | **演示脚本**：答辩/汇报用的 8 分钟流程 + 兜底预案 + 加分材料 |
 | `docs/loadtest-report.md` | **压测报告**：零基础入门（看哪些参数、用什么工具、怎么做）+ 四组场景数据、Nagle 40ms 等三个发现、容量推算 + 手把手复现 |
 | `docs/soak-report.md` | **长稳报告**：15 分钟基线 + 1 小时 50×4 人 Mesh 长稳实测（稳态 RSS +0.13 MB、fd 零增长、585 万转发零错误）与稳态窗口判据 |
 | `docs/runbook.md` | **运维手册**：系统全貌、日常操作、15 类故障的「怎么判断→怎么处置」、发布与回滚、证书、容量 |
